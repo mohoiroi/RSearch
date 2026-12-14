@@ -162,9 +162,9 @@ impl VolumeIndex {
             entries.sort_unstable_by_key(|e| e.frn);
         }
 
-        let dir_estimate = (entries.len() / 8).max(256);
+        let dir_count = entries.iter().filter(|e| e.is_dir()).count();
         let mut dir_frn_to_idx =
-            FxHashMap::with_capacity_and_hasher(dir_estimate, Default::default());
+            FxHashMap::with_capacity_and_hasher(dir_count, Default::default());
         for (idx, entry) in entries.iter().enumerate() {
             if entry.is_dir() {
                 dir_frn_to_idx.insert(entry.frn, idx as u32);
@@ -172,7 +172,6 @@ impl VolumeIndex {
         }
 
         entries.shrink_to_fit();
-        dir_frn_to_idx.shrink_to_fit();
         let count = entries.len();
 
         Self {
@@ -735,16 +734,15 @@ impl IndexEngine {
             if !entries.windows(2).all(|w| w[0].frn <= w[1].frn) {
                 entries.sort_unstable_by_key(|e| e.frn);
             }
-            let dir_estimate = (entries.len() / 8).max(256);
+            let dir_count = entries.iter().filter(|e| e.is_dir()).count();
             let mut dir_frn_to_idx =
-                FxHashMap::with_capacity_and_hasher(dir_estimate, Default::default());
+                FxHashMap::with_capacity_and_hasher(dir_count, Default::default());
             for (idx, entry) in entries.iter().enumerate() {
                 if entry.is_dir() {
                     dir_frn_to_idx.insert(entry.frn, idx as u32);
                 }
             }
             entries.shrink_to_fit();
-            dir_frn_to_idx.shrink_to_fit();
             let count = entries.len();
 
             drives.push(drive);

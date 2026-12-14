@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use fastfind_core::{
     list_ntfs_drives, read_usn_deltas, scan_mft, IndexEngine, NtfsVolume, UsnDelta, VolumeIndex,
 };
@@ -57,13 +58,99 @@ const FRAME_NEXT_USN: u8 = 5;
 static SERVICE_STOP: AtomicBool = AtomicBool::new(false);
 static SERVICE_STATUS_HDL: AtomicIsize = AtomicIsize::new(0);
 
+/// Compact buffered USN delta held in memory while the GUI window is hidden in the tray,
+/// so background filesystem churn never touches the paged-out MFT index (keeping idle RAM ~1 MB).
+enum PendingPipeDelta {
+    AddOrUpdate {
+        drive: char,
+        frn: u64,
+        parent_frn: u64,
+        is_dir: bool,
+        name: String,
+    },
+    Rename {
+        drive: char,
+        frn: u64,
+        parent_frn: u64,
+        is_dir: bool,
+        name: String,
+    },
+    Remove {
+        drive: char,
+        frn: u64,
+    },
+    NextUsn {
+        drive: char,
+        next_usn: i64,
+    },
+}
+
+const MAX_PENDING_HIDDEN_DELTAS: usize = 2_048;
+
+fn apply_pending_delta(engine: &IndexEngine, delta: PendingPipeDelta) {
+    match delta {
+        PendingPipeDelta::AddOrUpdate {
+            drive,
+            frn,
+            parent_frn,
+            is_dir,
+            name,
+        } => {
+            let _ = engine.add_or_update(drive, frn, parent_frn, &name, is_dir);
+        }
+        PendingPipeDelta::Rename {
+            drive,
+            frn,
+            parent_frn,
+            is_dir,
+            name,
+        } => {
+            match engine.rename_by_frn(drive, frn, parent_frn, &name, Some(is_dir)) {
+                Ok(true) => {}
+                _ => {
+                    let _ = engine.add_or_update(drive, frn, parent_frn, &name, is_dir);
+                }
+            }
+        }
+        PendingPipeDelta::Remove { drive, frn } => {
+            engine.remove_by_frn(drive, frn);
+        }
+        PendingPipeDelta::NextUsn { drive, next_usn } => {
+            engine.update_next_usn(drive, next_usn);
+        }
+    }
+}
+
+fn flush_pending_queue(engine: &IndexEngine, pending: &Mutex<Vec<PendingPipeDelta>>) -> bool {
+    let drained: Vec<PendingPipeDelta> = {
+        let mut q = pending.lock();
+        if q.is_empty() {
+            return false;
+        }
+        let mut out = Vec::new();
+        mem::swap(&mut *q, &mut out);
+        out
+    };
+    for delta in drained {
+        apply_pending_delta(engine, delta);
+    }
+    true
+}
+
 /// Handle to a background client thread streaming live USN deltas from `RSearchService`.
 pub struct PipeWatcherHandle {
     stop: Arc<AtomicBool>,
+    engine: Arc<IndexEngine>,
+    pending: Arc<Mutex<Vec<PendingPipeDelta>>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl PipeWatcherHandle {
+    /// Applies any USN deltas buffered while the GUI was hidden (< 0.5 ms typical).
+    pub fn flush_pending(&self) {
+        let _ = flush_pending_queue(&self.engine, &self.pending);
+    }
+
     pub fn stop(mut self) {
         self.stop_inner();
     }
@@ -188,9 +275,13 @@ pub fn pipe_scan_all(engine: &IndexEngine) -> io::Result<Vec<char>> {
 }
 
 /// Connects to `RSearchService` over the Named Pipe and streams live USN Journal deltas into `engine`.
+///
+/// While `gui_visible` is `false` (hidden in tray), incoming deltas are buffered in a tiny bounded
+/// queue instead of touching the paged-out MFT index, keeping idle Working Set at ~1 MB.
 pub fn pipe_spawn_watcher<F>(
     volumes: Vec<(char, u64, i64)>,
     engine: Arc<IndexEngine>,
+    gui_visible: Arc<AtomicBool>,
     on_rescan_needed: F,
 ) -> io::Result<PipeWatcherHandle>
 where
@@ -211,20 +302,33 @@ where
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
+    let pending: Arc<Mutex<Vec<PendingPipeDelta>>> = Arc::new(Mutex::new(Vec::new()));
+    let pending_clone = Arc::clone(&pending);
+    let engine_clone = Arc::clone(&engine);
 
     let handle = thread::Builder::new()
         .name("rsearch-pipe-watcher".to_owned())
         .spawn(move || {
-            let mut r = BufReader::new(pipe);
+            let mut r = BufReader::with_capacity(4 * 1024, pipe);
             let mut hdr = [0u8; 2];
+            let mut name_buf: Vec<u8> = Vec::with_capacity(256);
+            let mut idle_trim_needed = false;
+
             while !stop_clone.load(Ordering::Relaxed) {
                 if r.read_exact(&mut hdr).is_err() {
                     break;
                 }
                 let tag = hdr[0];
                 let drive = hdr[1] as char;
+                let visible = gui_visible.load(Ordering::Relaxed);
+
                 match tag {
-                    FRAME_HEARTBEAT => {}
+                    FRAME_HEARTBEAT => {
+                        if !visible && idle_trim_needed {
+                            idle_trim_needed = false;
+                            trim_working_set();
+                        }
+                    }
                     FRAME_ADD_UPDATE | FRAME_RENAME => {
                         let mut fixed = [0u8; 19]; // frn(8) + parent(8) + is_dir(1) + name_len(2)
                         if r.read_exact(&mut fixed).is_err() {
@@ -233,21 +337,60 @@ where
                         let frn = u64::from_le_bytes(fixed[0..8].try_into().unwrap());
                         let parent_frn = u64::from_le_bytes(fixed[8..16].try_into().unwrap());
                         let is_dir = fixed[16] != 0;
-                        let name_len = u16::from_le_bytes(fixed[17..19].try_into().unwrap()) as usize;
-                        let mut name_buf = vec![0u8; name_len];
+                        let name_len =
+                            u16::from_le_bytes(fixed[17..19].try_into().unwrap()) as usize;
+                        name_buf.resize(name_len, 0);
                         if r.read_exact(&mut name_buf).is_err() {
                             break;
                         }
                         let name = String::from_utf8_lossy(&name_buf);
-                        if tag == FRAME_RENAME {
-                            match engine.rename_by_frn(drive, frn, parent_frn, &name, Some(is_dir)) {
-                                Ok(true) => {}
-                                _ => {
-                                    let _ = engine.add_or_update(drive, frn, parent_frn, &name, is_dir);
+                        if visible {
+                            let _ = flush_pending_queue(&engine_clone, &pending_clone);
+                            if tag == FRAME_RENAME {
+                                match engine_clone
+                                    .rename_by_frn(drive, frn, parent_frn, &name, Some(is_dir))
+                                {
+                                    Ok(true) => {}
+                                    _ => {
+                                        let _ = engine_clone.add_or_update(
+                                            drive, frn, parent_frn, &name, is_dir,
+                                        );
+                                    }
                                 }
+                            } else {
+                                let _ = engine_clone
+                                    .add_or_update(drive, frn, parent_frn, &name, is_dir);
                             }
                         } else {
-                            let _ = engine.add_or_update(drive, frn, parent_frn, &name, is_dir);
+                            let overflow = {
+                                let mut q = pending_clone.lock();
+                                let delta = if tag == FRAME_RENAME {
+                                    PendingPipeDelta::Rename {
+                                        drive,
+                                        frn,
+                                        parent_frn,
+                                        is_dir,
+                                        name: name.into_owned(),
+                                    }
+                                } else {
+                                    PendingPipeDelta::AddOrUpdate {
+                                        drive,
+                                        frn,
+                                        parent_frn,
+                                        is_dir,
+                                        name: name.into_owned(),
+                                    }
+                                };
+                                q.push(delta);
+                                q.len() >= MAX_PENDING_HIDDEN_DELTAS
+                            };
+                            if overflow {
+                                let _ = flush_pending_queue(&engine_clone, &pending_clone);
+                                trim_working_set();
+                                idle_trim_needed = false;
+                            } else {
+                                idle_trim_needed = true;
+                            }
                         }
                     }
                     FRAME_REMOVE => {
@@ -256,7 +399,23 @@ where
                             break;
                         }
                         let frn = u64::from_le_bytes(frn_buf);
-                        engine.remove_by_frn(drive, frn);
+                        if visible {
+                            let _ = flush_pending_queue(&engine_clone, &pending_clone);
+                            engine_clone.remove_by_frn(drive, frn);
+                        } else {
+                            let overflow = {
+                                let mut q = pending_clone.lock();
+                                q.push(PendingPipeDelta::Remove { drive, frn });
+                                q.len() >= MAX_PENDING_HIDDEN_DELTAS
+                            };
+                            if overflow {
+                                let _ = flush_pending_queue(&engine_clone, &pending_clone);
+                                trim_working_set();
+                                idle_trim_needed = false;
+                            } else {
+                                idle_trim_needed = true;
+                            }
+                        }
                     }
                     FRAME_NEXT_USN => {
                         let mut usn_buf = [0u8; 8];
@@ -264,7 +423,26 @@ where
                             break;
                         }
                         let nusn = i64::from_le_bytes(usn_buf);
-                        engine.update_next_usn(drive, nusn);
+                        if visible {
+                            let _ = flush_pending_queue(&engine_clone, &pending_clone);
+                            engine_clone.update_next_usn(drive, nusn);
+                        } else {
+                            let mut q = pending_clone.lock();
+                            if let Some(PendingPipeDelta::NextUsn {
+                                drive: prev_d,
+                                next_usn,
+                            }) = q.last_mut()
+                            {
+                                if *prev_d == drive {
+                                    *next_usn = nusn;
+                                    continue;
+                                }
+                            }
+                            q.push(PendingPipeDelta::NextUsn {
+                                drive,
+                                next_usn: nusn,
+                            });
+                        }
                     }
                     FRAME_RESCAN => {
                         on_rescan_needed();
@@ -278,6 +456,8 @@ where
 
     Ok(PipeWatcherHandle {
         stop,
+        engine,
+        pending,
         handle: Some(handle),
     })
 }

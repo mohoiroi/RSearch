@@ -583,6 +583,7 @@ struct AppState {
     frecency: FrecencyStore,
     watchers: Arc<Mutex<Vec<WatcherHandle>>>,
     pipe_watcher: Arc<Mutex<Option<service::PipeWatcherHandle>>>,
+    gui_visible: Arc<AtomicBool>,
     service_install_prompted: Arc<AtomicBool>,
     is_scanning: Arc<AtomicBool>,
     scan_summary: Arc<Mutex<ScanSummary>>,
@@ -1289,7 +1290,14 @@ impl AppState {
         }
     }
 
+    fn flush_pending_pipe_deltas(&self) {
+        if let Some(ref pw) = *self.pipe_watcher.lock() {
+            pw.flush_pending();
+        }
+    }
+
     fn run_search(&mut self) {
+        self.flush_pending_pipe_deltas();
         // SAFETY: Cancels any pending debounced search timer.
         unsafe {
             KillTimer(self.hwnd_main, TIMER_SEARCH_DEBOUNCE);
@@ -2251,6 +2259,8 @@ impl AppState {
     }
 
     fn show_and_focus(&mut self) {
+        self.gui_visible.store(true, Ordering::SeqCst);
+        self.flush_pending_pipe_deltas();
         // SAFETY: Canceling any pending idle RAM trim timer now that the window is active.
         unsafe {
             KillTimer(self.hwnd_main, TIMER_IDLE_TRIM);
@@ -2300,6 +2310,7 @@ impl AppState {
     }
 
     fn hide_to_tray(&mut self) {
+        self.gui_visible.store(false, Ordering::SeqCst);
         self.quicklook_session = false;
         self.pinned_drawer_open = false;
         self.preview_resizing = false;
@@ -2434,6 +2445,7 @@ impl AppState {
         let engine = Arc::clone(&self.engine);
         let watchers = Arc::clone(&self.watchers);
         let pipe_watcher = Arc::clone(&self.pipe_watcher);
+        let gui_visible = Arc::clone(&self.gui_visible);
         let service_install_prompted = Arc::clone(&self.service_install_prompted);
         let is_scanning = Arc::clone(&self.is_scanning);
         let scan_summary = Arc::clone(&self.scan_summary);
@@ -2471,6 +2483,7 @@ impl AppState {
                                 if let Ok(pw) = service::pipe_spawn_watcher(
                                     vol_cursors,
                                     Arc::clone(&engine),
+                                    Arc::clone(&gui_visible),
                                     move || {
                                         // SAFETY: Posting `WM_APP_RESCAN` to main HWND is thread-safe.
                                         unsafe {
@@ -2508,6 +2521,7 @@ impl AppState {
                     if let Ok(pw) = service::pipe_spawn_watcher(
                         vol_cursors,
                         Arc::clone(&engine),
+                        Arc::clone(&gui_visible),
                         move || {
                             // SAFETY: Posting `WM_APP_RESCAN` to main HWND is thread-safe.
                             unsafe {
@@ -5047,6 +5061,7 @@ fn main() {
         frecency: FrecencyStore::load(),
         watchers: Arc::new(Mutex::new(Vec::new())),
         pipe_watcher: Arc::new(Mutex::new(None)),
+        gui_visible: Arc::new(AtomicBool::new(!start_hidden)),
         service_install_prompted: Arc::new(AtomicBool::new(false)),
         is_scanning: Arc::new(AtomicBool::new(false)),
         scan_summary: Arc::new(Mutex::new(ScanSummary {
@@ -5138,12 +5153,15 @@ fn main() {
         // Load Start Menu/Registry app catalog asynchronously off the UI thread (<64 KB).
         {
             let catalog_boot = Arc::clone(&st.app_catalog);
+            let visible_boot = Arc::clone(&st.gui_visible);
             let _ = thread::Builder::new()
                 .name("rsearch-async-boot".to_owned())
                 .spawn(move || {
                     let loaded_catalog = AppCatalog::load();
                     *catalog_boot.write() = loaded_catalog;
-                    shell::trim_working_set();
+                    if !visible_boot.load(Ordering::Relaxed) {
+                        shell::trim_working_set();
+                    }
                 });
         }
         st.start_background_scan_inner(true);
@@ -5152,6 +5170,7 @@ fn main() {
         updater::cleanup_old_binary();
         if st.settings.auto_check_updates {
             let pending_upd = Arc::clone(&st.pending_update);
+            let visible_upd = Arc::clone(&st.gui_visible);
             let hwnd_raw = st.hwnd_main as usize;
             let _ = thread::Builder::new()
                 .name("rsearch-auto-update".to_owned())
@@ -5163,6 +5182,10 @@ fn main() {
                         *pending_upd.lock() = Some(info);
                         // SAFETY: Posting `WM_APP_UPDATE_FOUND` to main HWND is thread-safe.
                         PostMessageW(hwnd_raw as HWND, WM_APP_UPDATE_FOUND, 0, 0);
+                    }
+                    // Reclaim WinHTTP DLL / TLS buffer working set immediately if app is hidden.
+                    if !visible_upd.load(Ordering::Relaxed) {
+                        shell::trim_working_set();
                     }
                 });
         }
