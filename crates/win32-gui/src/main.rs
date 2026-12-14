@@ -11,6 +11,7 @@ mod service;
 mod settings;
 mod shell;
 mod theme;
+mod updater;
 
 use std::borrow::Cow;
 use std::env;
@@ -107,6 +108,7 @@ const WM_APP_RESCAN: u32 = WM_APP + 3;
 const WM_APP_SEARCH_DONE: u32 = WM_APP + 4;
 const WM_APP_PREVIEW_DONE: u32 = WM_APP + 5;
 const WM_APP_SHOW_SELF: u32 = WM_APP + 6;
+const WM_APP_UPDATE_FOUND: u32 = WM_APP + 7;
 const COPYDATA_FOLDER_SCOPE: usize = 1;
 const EM_SETSEL: u32 = 0x00B1;
 
@@ -589,6 +591,8 @@ struct AppState {
     search_worker: SearchWorker,
     preview_gen: Arc<AtomicU64>,
     pending_preview: Arc<Mutex<Option<AsyncPreviewResult>>>,
+    pending_update: Arc<Mutex<Option<updater::UpdateInfo>>>,
+    available_update: Option<updater::UpdateInfo>,
     options: SearchOptions,
     has_query_text: bool,
     hover: HoverTarget,
@@ -2004,17 +2008,24 @@ impl AppState {
                     self.settings.theme_mode,
                 );
                 let mut draft = self.settings.clone();
-                show_options_dialog(
+                let mut upd = self.available_update.take();
+                let should_quit = show_options_dialog(
                     self.hwnd_main,
                     self.hinstance,
                     self.dpi,
                     &dlg_theme,
                     &mut draft,
+                    &mut upd,
                     &mut |next, clear_history, save_disk| {
                         self.apply_settings_live(next, clear_history, save_disk);
                     },
                 );
+                self.available_update = upd;
                 self.modal_open = false;
+                if should_quit {
+                    self.quit_app();
+                    return;
+                }
                 let hotkey_ok = register_app_hotkey(
                     self.hwnd_main,
                     self.settings.hotkey_mods,
@@ -4345,6 +4356,15 @@ unsafe extern "system" fn main_wnd_proc(
             state.show_and_focus();
             0
         }
+        WM_APP_UPDATE_FOUND => {
+            let found = state.pending_update.lock().take();
+            if let Some(info) = found {
+                let tag = info.tag_name.clone();
+                state.available_update = Some(info);
+                state.set_toast(format!("Có bản cập nhật mới {tag} — mở Cài đặt → Thông tin để cập nhật"));
+            }
+            0
+        }
         WM_COPYDATA => {
             if lparam != 0 {
                 // SAFETY: `lparam` points to `COPYDATASTRUCT` sent by a second `RSearch.exe --folder` invocation.
@@ -5038,6 +5058,8 @@ fn main() {
         search_worker,
         preview_gen: Arc::new(AtomicU64::new(0)),
         pending_preview: Arc::new(Mutex::new(None)),
+        pending_update: Arc::new(Mutex::new(None)),
+        available_update: None,
         options: initial_options,
         has_query_text: false,
         hover: HoverTarget::None,
@@ -5125,6 +5147,25 @@ fn main() {
                 });
         }
         st.start_background_scan_inner(true);
+        // Clean up any leftover `.old` binary from a prior self-update and run a deferred 1-shot
+        // silent update check 5s after boot (0ms startup impact, 0% idle CPU after completion).
+        updater::cleanup_old_binary();
+        if st.settings.auto_check_updates {
+            let pending_upd = Arc::clone(&st.pending_update);
+            let hwnd_raw = st.hwnd_main as usize;
+            let _ = thread::Builder::new()
+                .name("rsearch-auto-update".to_owned())
+                .spawn(move || {
+                    thread::sleep(Duration::from_secs(5));
+                    if let updater::UpdateCheckResult::Available(info) =
+                        updater::check_latest_release()
+                    {
+                        *pending_upd.lock() = Some(info);
+                        // SAFETY: Posting `WM_APP_UPDATE_FOUND` to main HWND is thread-safe.
+                        PostMessageW(hwnd_raw as HWND, WM_APP_UPDATE_FOUND, 0, 0);
+                    }
+                });
+        }
         if let Some(ref folder) = initial_folder {
             let q = format_folder_scope_query(folder);
             st.set_query_text(&q);

@@ -36,6 +36,7 @@ pub struct AppSettings {
     pub full_row_select: bool,
     pub always_on_top: bool,
     pub sound_on_open: bool,
+    pub auto_check_updates: bool,
     pub show_filters: bool,
     pub show_preview: bool,
     pub show_status_bar: bool,
@@ -99,6 +100,7 @@ impl Default for AppSettings {
             full_row_select: true,
             always_on_top: false,
             sound_on_open: true,
+            auto_check_updates: true,
             show_filters: true,
             show_preview: false,
             show_status_bar: true,
@@ -216,6 +218,7 @@ impl AppSettings {
              full_row_select={}\n\
              always_on_top={}\n\
              sound_on_open={}\n\
+             auto_check_updates={}\n\
              show_filters={}\n\
              show_preview={}\n\
              show_status_bar={}\n\
@@ -260,6 +263,7 @@ impl AppSettings {
             self.full_row_select,
             self.always_on_top,
             self.sound_on_open,
+            self.auto_check_updates,
             self.show_filters,
             self.show_preview,
             self.show_status_bar,
@@ -352,6 +356,7 @@ impl AppSettings {
                 "full_row_select" => s.full_row_select = parse_bool(),
                 "always_on_top" => s.always_on_top = parse_bool(),
                 "sound_on_open" => s.sound_on_open = parse_bool(),
+                "auto_check_updates" => s.auto_check_updates = parse_bool(),
                 "show_filters" => s.show_filters = parse_bool(),
                 "show_preview" => s.show_preview = parse_bool(),
                 "show_status_bar" => s.show_status_bar = parse_bool(),

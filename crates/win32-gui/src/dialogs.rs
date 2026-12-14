@@ -3,9 +3,11 @@ use std::ffi::c_void;
 use std::fs;
 use std::mem;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -33,11 +35,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
-    LoadImageW, MoveWindow, PeekMessageW, RegisterClassExW, SendMessageW, SetCursor,
+    LoadImageW, MoveWindow, PeekMessageW, PostMessageW, RegisterClassExW, SendMessageW, SetCursor,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
     BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL,
     GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MSG,
-    PM_REMOVE, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
+    PM_REMOVE, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
@@ -50,13 +52,19 @@ use crate::settings::{
     format_hotkey, AppSettings, ONE_CLICK_APP, ONE_CLICK_FILE, ONE_CLICK_FOLDER,
     ONE_CLICK_SETTING, ONE_CLICK_WEB_CALC,
 };
-use crate::shell::{play_open_sound, to_wide_null, with_wide_stack};
+use crate::shell::{open_file, play_open_sound, to_wide_null, with_wide_stack};
 use crate::theme::{
     apply_dwm_dark_chrome, apply_dwm_dialog_chrome, apply_window_theme, resolve_is_light, rgb,
     to_win_rect, Palette, ThemeResources, ACCENT_PRESETS,
 };
+use crate::updater::{
+    check_latest_release, download_and_install_update, UpdateCheckResult, UpdateInfo,
+    CURRENT_VERSION,
+};
 
 const EM_SETSEL: u32 = 0x00B1;
+const WM_APP_DLG_UPD_CHECK: u32 = WM_APP + 21;
+const WM_APP_DLG_UPD_APPLY: u32 = WM_APP + 22;
 const ID_OK: isize = 1;
 const ID_CANCEL: isize = 2;
 
@@ -539,6 +547,8 @@ enum OptHover {
     SvcPrimary,
     SvcUninstall,
     SvcRefresh,
+    AutoUpdateToggle,
+    UpdateActionBtn,
     Reset,
     Close,
     Scrollbar,
@@ -550,6 +560,13 @@ struct OptionsDialogState<'a> {
     suppress_edit_live: bool,
     data_notice: Option<&'static str>,
     done: bool,
+    should_quit: bool,
+    available_update: Option<UpdateInfo>,
+    update_busy: bool,
+    update_status: String,
+    pending_upd_check: Arc<Mutex<Option<UpdateCheckResult>>>,
+    pending_upd_apply: Arc<Mutex<Option<Result<(), String>>>>,
+    auto_upd_anim: f32,
     active_tab: usize, // 0 = Chung, 1 = Giao diện, 2 = Định dạng, 3 = Dịch vụ, 4 = Thông tin
     scroll_y: i32,
     scroll_target_y: f32,
@@ -598,6 +615,8 @@ struct OptionsDialogState<'a> {
     svc_primary_btn: BoxRect,
     svc_uninstall_btn: BoxRect,
     svc_refresh_btn: BoxRect,
+    auto_upd_row: BoxRect,
+    btn_update_action: BoxRect,
     btn_reset: BoxRect,
     btn_close: BoxRect,
     edit_excludes: HWND,
@@ -817,6 +836,16 @@ impl OptionsDialogState<'_> {
                 self.ui_toggle_anim[i] = ui_t[i];
                 need_repaint = true;
             }
+        }
+        let upd_t = if self.settings.auto_check_updates { 1.0 } else { 0.0 };
+        let upd_diff = upd_t - self.auto_upd_anim;
+        if upd_diff.abs() > 0.002 {
+            self.auto_upd_anim += upd_diff * k_tog;
+            running = true;
+            need_repaint = true;
+        } else if upd_diff.abs() > 0.0 {
+            self.auto_upd_anim = upd_t;
+            need_repaint = true;
         }
 
         // 5. Smooth slider thumb glide (on track click / Reset / Import; instant while dragging)
@@ -1058,6 +1087,14 @@ impl OptionsDialogState<'_> {
                     return OptHover::ClearHistoryBtn;
                 }
             }
+            4 => {
+                if pt_in(x, cy, self.auto_upd_row) {
+                    return OptHover::AutoUpdateToggle;
+                }
+                if pt_in(x, cy, self.btn_update_action) {
+                    return OptHover::UpdateActionBtn;
+                }
+            }
             _ => {}
         }
         OptHover::None
@@ -1143,6 +1180,7 @@ impl OptionsDialogState<'_> {
         self.settings.explorer_context_menu = def.explorer_context_menu;
         self.settings.always_on_top = def.always_on_top;
         self.settings.sound_on_open = def.sound_on_open;
+        self.settings.auto_check_updates = def.auto_check_updates;
         self.settings.acrylic_backdrop = def.acrylic_backdrop;
         self.settings.show_search_border = def.show_search_border;
         self.settings.show_filters = def.show_filters;
@@ -1208,8 +1246,9 @@ pub fn show_options_dialog(
     dpi: u32,
     theme: &ThemeResources,
     current: &mut AppSettings,
+    available_update: &mut Option<UpdateInfo>,
     on_apply: &mut dyn FnMut(&AppSettings, bool, bool),
-) {
+) -> bool {
     let class_name = to_wide_null("RSearchFluentOptionsDialog");
     // SAFETY: `WNDCLASSEXW` is a POD C struct; registering is idempotent.
     let mut wc: WNDCLASSEXW = unsafe { mem::zeroed() };
@@ -1257,7 +1296,7 @@ pub fn show_options_dialog(
         )
     };
     if hwnd.is_null() {
-        return;
+        return false;
     }
 
     let init_light = resolve_is_light(current.theme_mode);
@@ -1300,7 +1339,7 @@ pub fn show_options_dialog(
         scale_px(712, dpi), // Tab 1: Giao diện
         scale_px(628, dpi), // Tab 2: Định dạng + Bookmarks
         scale_px(330, dpi), // Tab 3: Dịch vụ + Dữ liệu & Sao lưu
-        scale_px(506, dpi), // Tab 4: Thông tin
+        scale_px(596, dpi), // Tab 4: Thông tin + Cập nhật + Mẹo sử dụng
     ];
 
     let edit_cls = to_wide_null("EDIT");
@@ -1516,6 +1555,20 @@ pub fn show_options_dialog(
     let svc_uninstall_btn = BoxRect::new(svc_primary_btn.right() + svc_gap, svc_btn_y, scale_px(84, dpi), svc_btn_h);
     let svc_refresh_btn = BoxRect::new(svc_uninstall_btn.right() + svc_gap, svc_btn_y, scale_px(88, dpi), svc_btn_h);
 
+    // Tab 4 (Thông tin): Auto-update toggle row (y = 114..156) & Update button (y = 164..192)
+    let auto_upd_row = BoxRect::new(content_x, scale_px(114, dpi), content_w, scale_px(42, dpi));
+    let upd_btn_w = scale_px(124, dpi);
+    let btn_update_action = BoxRect::new(
+        content_x + content_w - card_pad - upd_btn_w,
+        scale_px(164, dpi),
+        upd_btn_w,
+        scale_px(28, dpi),
+    );
+    let init_upd_status = match available_update.as_ref() {
+        Some(info) => format!("Có phiên bản mới: {} (GitHub)", info.tag_name),
+        None => format!("Phiên bản hiện tại: v{CURRENT_VERSION}"),
+    };
+
     let colors = DlgColors::for_mode(init_light);
     let mut dlg_state = OptionsDialogState {
         settings: current.clone(),
@@ -1523,6 +1576,13 @@ pub fn show_options_dialog(
         suppress_edit_live: false,
         data_notice: None,
         done: false,
+        should_quit: false,
+        available_update: available_update.clone(),
+        update_busy: false,
+        update_status: init_upd_status,
+        pending_upd_check: Arc::new(Mutex::new(None)),
+        pending_upd_apply: Arc::new(Mutex::new(None)),
+        auto_upd_anim: if current.auto_check_updates { 1.0 } else { 0.0 },
         active_tab: 0,
         scroll_y: 0,
         scroll_target_y: 0.0,
@@ -1596,6 +1656,8 @@ pub fn show_options_dialog(
         svc_primary_btn,
         svc_uninstall_btn,
         svc_refresh_btn,
+        auto_upd_row,
+        btn_update_action,
         btn_reset,
         btn_close,
         edit_excludes,
@@ -1707,6 +1769,8 @@ pub fn show_options_dialog(
     }
 
     *current = mem::take(&mut dlg_state.settings);
+    *available_update = dlg_state.available_update.take();
+    dlg_state.should_quit
 }
 
 fn btn_fill_color(primary: bool, hovered: bool, accent: COLORREF, c: &DlgColors) -> COLORREF {
@@ -2079,8 +2143,27 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                     cv_btn_bg(&cv, state.btn_clear_history, sy_f, false, state.hover == OptHover::ClearHistoryBtn, c.mono_accent, dpi, &c);
                 }
                 _ => {
-                    cv.round_rect_f(cx as f32, y_of_f(44), cw_inner as f32, scale_px(84, dpi) as f32, card_r, c.bg_card, Some(c.border_card));
-                    cv.round_rect_f(cx as f32, y_of_f(174), cw_inner as f32, scale_px(314, dpi) as f32, card_r, c.bg_card, Some(c.border_card));
+                    cv.round_rect_f(cx as f32, y_of_f(44), cw_inner as f32, scale_px(158, dpi) as f32, card_r, c.bg_card, Some(c.border_card));
+                    cv_toggle_bg(
+                        &cv,
+                        state.auto_upd_row,
+                        sy_f,
+                        state.auto_upd_anim,
+                        state.hover == OptHover::AutoUpdateToggle,
+                        dpi,
+                        &c,
+                    );
+                    cv_btn_bg(
+                        &cv,
+                        state.btn_update_action,
+                        sy_f,
+                        state.available_update.is_some(),
+                        state.hover == OptHover::UpdateActionBtn,
+                        c.mono_accent,
+                        dpi,
+                        &c,
+                    );
+                    cv.round_rect_f(cx as f32, y_of_f(238), cw_inner as f32, scale_px(314, dpi) as f32, card_r, c.bg_card, Some(c.border_card));
                 }
             }
 
@@ -2371,24 +2454,80 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                 draw_btn_label(hdc, shift_rect(state.btn_clear_history, sy), "Xóa lịch sử", false, state.hover == OptHover::ClearHistoryBtn, c.mono_accent, theme, &c);
             }
             _ => {
-                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(18), cx + cw_inner, "Thông tin ứng dụng", dpi, theme, &c);
+                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(18), cx + cw_inner, "Thông tin & Cập nhật", dpi, theme, &c);
                 SelectObject(hdc, theme.font_heading);
                 SetTextColor(hdc, c.text_primary);
-                let mut title_rc = RECT { left: cx + card_pad, top: y_of(56), right: cx + cw_inner - card_pad, bottom: y_of(82) };
-                let tw = to_wide_null("RSearch v0.1.0");
-                DrawTextW(hdc, tw.as_ptr(), (tw.len() - 1) as i32, &mut title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                let mut title_rc = RECT { left: cx + card_pad, top: y_of(54), right: cx + cw_inner - card_pad, bottom: y_of(80) };
+                with_wide_stack(&format!("RSearch v{CURRENT_VERSION}"), |p, len| {
+                    DrawTextW(hdc, p, len, &mut title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                });
 
                 SelectObject(hdc, theme.font_ui);
                 SetTextColor(hdc, c.text_muted);
-                let aw = to_wide_null("Tác giả: Mohoiroi");
-                DrawTextW(hdc, aw.as_ptr(), (aw.len() - 1) as i32, &mut title_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                with_wide_stack("Tác giả: Mohoiroi", |p, len| {
+                    DrawTextW(hdc, p, len, &mut title_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                });
 
                 SelectObject(hdc, theme.font_small);
-                let mut sub_rc = RECT { left: cx + card_pad, top: y_of(88), right: cx + cw_inner - card_pad, bottom: y_of(114) };
-                let sw = to_wide_null("Tìm kiếm tệp NTFS siêu tốc · Nhẹ RAM · Tối giản cho Windows 11");
-                DrawTextW(hdc, sw.as_ptr(), (sw.len() - 1) as i32, &mut sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                let mut sub_rc = RECT { left: cx + card_pad, top: y_of(82), right: cx + cw_inner - card_pad, bottom: y_of(106) };
+                with_wide_stack("Tìm kiếm tệp NTFS siêu tốc · Nhẹ RAM · Tối giản cho Windows 11", |p, len| {
+                    DrawTextW(hdc, p, len, &mut sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                });
 
-                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(148), cx + cw_inner, "Mẹo sử dụng & Phím tắt", dpi, theme, &c);
+                let op_u = SelectObject(hdc, div_p);
+                MoveToEx(hdc, cx + card_pad, y_of(114), ptr::null_mut());
+                LineTo(hdc, cx + cw_inner - card_pad, y_of(114));
+                SelectObject(hdc, op_u);
+
+                draw_toggle_label(
+                    hdc,
+                    shift_rect(state.auto_upd_row, sy),
+                    "Tự động kiểm tra cập nhật",
+                    "Kiểm tra ngầm bản mới trên GitHub sau khi mở app (0% idle CPU)",
+                    true,
+                    div_p,
+                    dpi,
+                    theme,
+                    &c,
+                );
+
+                SelectObject(hdc, theme.font_small);
+                SetTextColor(
+                    hdc,
+                    if state.available_update.is_some() {
+                        c.mono_accent
+                    } else {
+                        c.text_secondary
+                    },
+                );
+                let mut ust_rc = RECT {
+                    left: cx + card_pad,
+                    top: y_of(158),
+                    right: state.btn_update_action.x - scale_px(10, dpi),
+                    bottom: y_of(198),
+                };
+                with_wide_stack(&state.update_status, |p, len| {
+                    DrawTextW(hdc, p, len, &mut ust_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                });
+                let upd_btn_lbl = if state.update_busy {
+                    "Đang xử lý..."
+                } else if state.available_update.is_some() {
+                    "Cập nhật ngay"
+                } else {
+                    "Kiểm tra cập nhật"
+                };
+                draw_btn_label(
+                    hdc,
+                    shift_rect(state.btn_update_action, sy),
+                    upd_btn_lbl,
+                    state.available_update.is_some(),
+                    state.hover == OptHover::UpdateActionBtn,
+                    c.mono_accent,
+                    theme,
+                    &c,
+                );
+
+                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(214), cx + cw_inner, "Mẹo sử dụng & Phím tắt", dpi, theme, &c);
                 let tips = [
                     ("Phím ↓ hoặc ấn 🔍", "Mở mục đã ghim & mở gần đây"),
                     ("Alt + ↑ / ↓", "Đổi thứ tự ghim · Duyệt lịch sử"),
@@ -2400,7 +2539,7 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                 ];
                 let tr_h = scale_px(42, dpi);
                 for (i, &(k, v)) in tips.iter().enumerate() {
-                    let ry = y_of(184) + (i as i32) * tr_h;
+                    let ry = y_of(248) + (i as i32) * tr_h;
                     if ry + tr_h < 0 || ry > view_h {
                         continue;
                     }
@@ -3027,6 +3166,58 @@ unsafe extern "system" fn options_wnd_proc(
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 }
+                OptHover::AutoUpdateToggle => {
+                    state.settings.auto_check_updates = !state.settings.auto_check_updates;
+                    state.start_dlg_anim(hwnd);
+                    state.apply_live(hwnd, false, true);
+                    // SAFETY: Repainting toggled auto-update switch.
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                OptHover::UpdateActionBtn => {
+                    if !state.update_busy {
+                        if let Some(info) = state.available_update.clone() {
+                            if let Some(exe_url) = info.exe_url {
+                                state.update_busy = true;
+                                state.update_status = format!("Đang tải {}...", info.tag_name);
+                                let slot = Arc::clone(&state.pending_upd_apply);
+                                let hwnd_raw = hwnd as usize;
+                                let _ = thread::Builder::new()
+                                    .name("rsearch-upd-apply".to_owned())
+                                    .spawn(move || {
+                                        let res = download_and_install_update(&exe_url);
+                                        *slot.lock() = Some(res);
+                                        // SAFETY: Posting completion notification back to modal dialog HWND.
+                                        unsafe {
+                                            PostMessageW(hwnd_raw as HWND, WM_APP_DLG_UPD_APPLY, 0, 0);
+                                        }
+                                    });
+                            } else {
+                                open_file(&info.html_url);
+                            }
+                        } else {
+                            state.update_busy = true;
+                            state.update_status = "Đang kiểm tra bản mới trên GitHub...".to_owned();
+                            let slot = Arc::clone(&state.pending_upd_check);
+                            let hwnd_raw = hwnd as usize;
+                            let _ = thread::Builder::new()
+                                .name("rsearch-upd-check".to_owned())
+                                .spawn(move || {
+                                    let res = check_latest_release();
+                                    *slot.lock() = Some(res);
+                                    // SAFETY: Posting check result back to modal dialog HWND.
+                                    unsafe {
+                                        PostMessageW(hwnd_raw as HWND, WM_APP_DLG_UPD_CHECK, 0, 0);
+                                    }
+                                });
+                        }
+                        // SAFETY: Repainting dialog with live update progress status.
+                        unsafe {
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                    }
+                }
                 OptHover::Reset => {
                     state.reset_defaults();
                     state.start_dlg_anim(hwnd);
@@ -3078,6 +3269,51 @@ unsafe extern "system" fn options_wnd_proc(
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 }
+            }
+            0
+        }
+        WM_APP_DLG_UPD_CHECK => {
+            state.update_busy = false;
+            if let Some(res) = state.pending_upd_check.lock().take() {
+                match res {
+                    UpdateCheckResult::UpToDate => {
+                        state.available_update = None;
+                        state.update_status = format!("Bạn đang dùng bản mới nhất (v{CURRENT_VERSION})");
+                    }
+                    UpdateCheckResult::Available(info) => {
+                        state.update_status = format!("Có bản mới {} — bấm Cập nhật ngay!", info.tag_name);
+                        state.available_update = Some(info);
+                    }
+                    UpdateCheckResult::Error(e) => {
+                        state.update_status = e;
+                    }
+                }
+            }
+            // SAFETY: Repainting dialog with update check result.
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_APP_DLG_UPD_APPLY => {
+            state.update_busy = false;
+            if let Some(res) = state.pending_upd_apply.lock().take() {
+                match res {
+                    Ok(()) => {
+                        state.should_quit = true;
+                        state.done = true;
+                    }
+                    Err(e) => {
+                        state.update_status = e;
+                        if let Some(ref info) = state.available_update {
+                            open_file(&info.html_url);
+                        }
+                    }
+                }
+            }
+            // SAFETY: Repainting dialog with update apply result.
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }

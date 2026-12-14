@@ -5,9 +5,22 @@
 
 [![Release v0.1](https://img.shields.io/badge/Release-v0.1-60CDFF?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/tag/v0.1)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/tag/v0.1)
-[![Size](https://img.shields.io/badge/Portable-0.76%20MB-22C55E?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/download/v0.1/RSearch-win64.zip)
+[![Size](https://img.shields.io/badge/Portable-0.77%20MB-22C55E?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/download/v0.1/RSearch-win64.zip)
 
-[Tiếng Việt](#tiếng-việt) · [English](#english) · [Tải về / Download v0.1](https://github.com/mohoiroi/RSearch/releases/tag/v0.1)
+[Hình ảnh / Screenshots](#screenshots) · [Tiếng Việt](#tiếng-việt) · [English](#english) · [Tải về / Download v0.1](https://github.com/mohoiroi/RSearch/releases/tag/v0.1)
+
+---
+
+<a id="screenshots"></a>
+## Hình ảnh sản phẩm / Screenshots
+
+| Thanh tìm kiếm tối giản (`Alt + Space`) | Tìm kiếm siêu tốc (65.041 kết quả trong 10.8 ms) |
+| :---: | :---: |
+| ![RSearch Compact Bar](docs/screenshots/hero-compact.png) | ![RSearch Instant Results](docs/screenshots/search-results.png) |
+
+| Cài đặt Chung & Phím tắt | Tùy biến Giao diện, Màu chủ đề & Acrylic |
+| :---: | :---: |
+| ![RSearch General Settings](docs/screenshots/settings-general.png) | ![RSearch Appearance Settings](docs/screenshots/settings-appearance.png) |
 
 ---
 
@@ -44,6 +57,8 @@ Thay vì quét từng thư mục trên ổ cứng hay chạy dịch vụ đánh 
 - **Giao diện Windows 11 gốc & Animation mượt VSync**
   - Chế độ **Tối / Sáng / Tự động đồng bộ Windows** (`WM_SETTINGCHANGE`), kính mờ Acrylic, 5 màu chủ đề + chọn màu tùy chỉnh.
   - Bảng Cài đặt áp dụng ngay lập tức (không cần bấm Lưu), cuộn mượt và animation khóa trực tiếp vào VSync phần cứng (`DwmFlush`).
+- **Tự động cập nhật gọn nhẹ (WinHTTP)**
+  - Tự kiểm tra phiên bản mới từ GitHub Releases (có thể bật/tắt trong **Cài đặt → Thông tin**), tải và tự thay thế tệp `.exe` an toàn chỉ với 1 lần nhấn.
 
 ---
 
@@ -113,6 +128,7 @@ Instead of crawling folders or running heavy background disk indexers, RSearch r
 - **Built-in Launcher**: Bilingual Windows Settings & Start Menu app search, slash commands (`/mới`, `/nặng`, `/a-z`, `/cài đặt`), instant calculator `(1250 + 350) * 1.1`, unit converter (`150mb to gb`, `30 c to f`), hex color preview `#60CDFF`, pinned favorites (`Alt+↑/↓`), recent items, and saved Bookmarks.
 - **Resizable Preview Pane (`Alt+P`) & Multi-Select**: Live image/video/PDF thumbnails, text/code snippets (auto-jump & highlight `content:` matches), folder contents listing, draggable splitter, plus multi-select (`Ctrl+Click`, `Shift+Click`, `Ctrl+Shift+A`) for batch Copy, Cut, Delete, Copy Path, and Shell Drag & Drop.
 - **Native Windows 11 UI**: Dark / Light / Auto Windows-synced themes (`WM_SETTINGCHANGE`), Acrylic backdrop, instant live-apply Settings, and hardware VSync-locked (`DwmFlush`) animations.
+- **Built-in Auto-Updater**: Lightweight WinHTTP check against GitHub Releases (toggleable in **Settings → About**) with one-click atomic self-update.
 
 ---
 
