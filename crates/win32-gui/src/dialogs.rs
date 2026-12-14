@@ -50,7 +50,7 @@ use crate::settings::{
     format_hotkey, AppSettings, ONE_CLICK_APP, ONE_CLICK_FILE, ONE_CLICK_FOLDER,
     ONE_CLICK_SETTING, ONE_CLICK_WEB_CALC,
 };
-use crate::shell::{play_open_sound, to_wide_null};
+use crate::shell::{play_open_sound, to_wide_null, with_wide_stack};
 use crate::theme::{
     apply_dwm_dark_chrome, apply_dwm_dialog_chrome, apply_window_theme, resolve_is_light, rgb,
     to_win_rect, Palette, ThemeResources, ACCENT_PRESETS,
@@ -1751,8 +1751,9 @@ unsafe fn draw_btn_label(
         let old_f = SelectObject(hdc, if primary { theme.font_ui_semibold } else { theme.font_ui });
         SetTextColor(hdc, if primary { contrast_on_color(fill) } else { c.text_primary });
         let mut wr = to_win_rect(rect);
-        let w = to_wide_null(label);
-        DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        with_wide_stack(label, |p, len| {
+            DrawTextW(hdc, p, len, &mut wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        });
         SelectObject(hdc, old_f);
     }
 }
@@ -1816,8 +1817,9 @@ unsafe fn draw_toggle_label(
             right: text_r,
             bottom: row.y + scale_px(23, dpi),
         };
-        let lw = to_wide_null(label);
-        DrawTextW(hdc, lw.as_ptr(), (lw.len() - 1) as i32, &mut lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        with_wide_stack(label, |p, len| {
+            DrawTextW(hdc, p, len, &mut lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        });
 
         SelectObject(hdc, theme.font_small);
         SetTextColor(hdc, c.text_muted);
@@ -1827,8 +1829,9 @@ unsafe fn draw_toggle_label(
             right: text_r,
             bottom: row.bottom() - scale_px(3, dpi),
         };
-        let sw_txt = to_wide_null(subtitle);
-        DrawTextW(hdc, sw_txt.as_ptr(), (sw_txt.len() - 1) as i32, &mut src, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        with_wide_stack(subtitle, |p, len| {
+            DrawTextW(hdc, p, len, &mut src, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        });
         SelectObject(hdc, old_f);
     }
 }
@@ -2494,8 +2497,9 @@ unsafe fn draw_section_label(hdc: HDC, x: i32, y: i32, right: i32, title: &str, 
         let old_f = SelectObject(hdc, theme.font_ui);
         SetTextColor(hdc, c.text_secondary);
         let mut rc = RECT { left: x, top: y, right, bottom: y + scale_px(20, dpi) };
-        let w = to_wide_null(title);
-        DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut rc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+        with_wide_stack(title, |p, len| {
+            DrawTextW(hdc, p, len, &mut rc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+        });
         SelectObject(hdc, old_f);
     }
 }
@@ -2549,8 +2553,9 @@ unsafe fn draw_toggle_row(
             right: text_r,
             bottom: row.y + scale_px(23, dpi),
         };
-        let lw = to_wide_null(label);
-        DrawTextW(hdc, lw.as_ptr(), (lw.len() - 1) as i32, &mut lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        with_wide_stack(label, |p, len| {
+            DrawTextW(hdc, p, len, &mut lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        });
 
         SelectObject(hdc, theme.font_small);
         SetTextColor(hdc, c.text_muted);
@@ -2560,8 +2565,9 @@ unsafe fn draw_toggle_row(
             right: text_r,
             bottom: row.bottom() - scale_px(3, dpi),
         };
-        let sw_txt = to_wide_null(subtitle);
-        DrawTextW(hdc, sw_txt.as_ptr(), (sw_txt.len() - 1) as i32, &mut src, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        with_wide_stack(subtitle, |p, len| {
+            DrawTextW(hdc, p, len, &mut src, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        });
         SelectObject(hdc, old_f);
 
         // Smoothly interpolated pill fill, knob position, and knob color (`progress`: 0.0 -> 1.0)
@@ -2612,8 +2618,9 @@ fn draw_footer_btn(
         let old_f = SelectObject(hdc, if primary { theme.font_ui_semibold } else { theme.font_ui });
         SetTextColor(hdc, if primary { contrast_on_color(fill_color) } else { c.text_primary });
         let mut wr = to_win_rect(rect);
-        let w = to_wide_null(label);
-        DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        with_wide_stack(label, |p, len| {
+            DrawTextW(hdc, p, len, &mut wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        });
         SelectObject(hdc, old_f);
     }
 }

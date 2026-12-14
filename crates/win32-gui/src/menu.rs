@@ -7,10 +7,10 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect,
-    ScreenToClient, SelectObject, SetBkMode, SetTextColor, DT_CALCRECT, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, ScreenToClient,
+    SelectObject, SetBkMode, SetTextColor, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
@@ -362,23 +362,13 @@ fn paint_fluent_menu(hwnd: HWND, state: &FluentMenuState<'_>) {
         let bmp = CreateCompatibleBitmap(hdc, w, h);
         let old_bmp = SelectObject(mem_dc, bmp);
 
-        let bg_brush = CreateSolidBrush(if theme.is_light {
-            rgb(249, 249, 251)
-        } else {
-            rgb(36, 36, 36)
-        });
-        let hover_brush = CreateSolidBrush(if theme.is_light {
-            rgb(232, 236, 244)
-        } else {
-            rgb(52, 52, 52)
-        });
         let full_rc = RECT {
             left: 0,
             top: 0,
             right: w,
             bottom: h,
         };
-        FillRect(mem_dc, &full_rc, bg_brush);
+        FillRect(mem_dc, &full_rc, theme.brush_canvas);
 
         SetBkMode(mem_dc, TRANSPARENT as i32);
         let radius = scale_px(5, dpi);
@@ -398,7 +388,7 @@ fn paint_fluent_menu(hwnd: HWND, state: &FluentMenuState<'_>) {
 
             let hovered = state.hover_idx == Some(i);
             if hovered {
-                let ob = SelectObject(mem_dc, hover_brush);
+                let ob = SelectObject(mem_dc, theme.brush_pill_hover);
                 let op = SelectObject(mem_dc, theme.pen_border);
                 RoundRect(mem_dc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
                 SelectObject(mem_dc, ob);
@@ -489,8 +479,6 @@ fn paint_fluent_menu(hwnd: HWND, state: &FluentMenuState<'_>) {
         }
 
         BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-        DeleteObject(bg_brush);
-        DeleteObject(hover_brush);
         SelectObject(mem_dc, old_bmp);
         DeleteObject(bmp);
         DeleteDC(mem_dc);

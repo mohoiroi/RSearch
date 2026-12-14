@@ -2291,6 +2291,10 @@ impl AppState {
     fn hide_to_tray(&mut self) {
         self.quicklook_session = false;
         self.pinned_drawer_open = false;
+        self.preview_resizing = false;
+        self.scrollbar_dragging = false;
+        self.drag_start = None;
+        self.collapse_multi_on_up = None;
         self.search_loading = false;
         self.load_bar_done_at = None;
         self.fade_in_start = None;
@@ -3224,14 +3228,15 @@ impl AppState {
                 };
                 let old_f = SelectObject(hdc, self.theme.font_small);
                 SetTextColor(hdc, self.theme.col_text_muted);
-                let sw = shell::to_wide_null(&subtitle);
-                DrawTextW(
-                    hdc,
-                    sw.as_ptr(),
-                    (sw.len().saturating_sub(1)) as i32,
-                    &mut line2_rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
+                shell::with_wide_stack(&subtitle, |p, len| {
+                    DrawTextW(
+                        hdc,
+                        p,
+                        len,
+                        &mut line2_rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                });
                 SelectObject(hdc, old_f);
             }
 
@@ -3371,27 +3376,27 @@ fn draw_highlighted_line(
             if seg.is_empty() || *x >= max_x {
                 return;
             }
-            let wide = shell::to_wide_null(seg);
-            let len = wide.len().saturating_sub(1) as i32;
-            if len == 0 {
-                return;
-            }
-            let mut sz: SIZE = mem::zeroed();
-            GetTextExtentPoint32W(hdc, wide.as_ptr(), len, &mut sz);
-            let mut s_rc = RECT {
-                left: *x,
-                top: rc.top,
-                right: max_x,
-                bottom: rc.bottom,
-            };
-            SetTextColor(hdc, col);
-            let flags = if *x + sz.cx > max_x {
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
-            } else {
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
-            };
-            DrawTextW(hdc, wide.as_ptr(), len, &mut s_rc, flags);
-            *x += sz.cx;
+            shell::with_wide_stack(seg, |p, len| {
+                if len == 0 {
+                    return;
+                }
+                let mut sz: SIZE = mem::zeroed();
+                GetTextExtentPoint32W(hdc, p, len, &mut sz);
+                let mut s_rc = RECT {
+                    left: *x,
+                    top: rc.top,
+                    right: max_x,
+                    bottom: rc.bottom,
+                };
+                SetTextColor(hdc, col);
+                let flags = if *x + sz.cx > max_x {
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
+                } else {
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+                };
+                DrawTextW(hdc, p, len, &mut s_rc, flags);
+                *x += sz.cx;
+            });
         };
 
         for &(s, e) in ranges {

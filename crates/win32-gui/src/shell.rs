@@ -56,6 +56,24 @@ pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Encodes `s` to null-terminated UTF-16 on a 128-unit stack buffer (0 heap allocations for
+/// virtually all UI labels, filenames, and paths), falling back to a `Vec<u16>` only if longer.
+#[inline]
+pub fn with_wide_stack<R>(s: &str, f: impl FnOnce(*const u16, i32) -> R) -> R {
+    let mut buf = [0u16; 128];
+    let mut len = 0usize;
+    for unit in s.encode_utf16() {
+        if len >= 127 {
+            let heap = to_wide_null(s);
+            return f(heap.as_ptr(), (heap.len().saturating_sub(1)) as i32);
+        }
+        buf[len] = unit;
+        len += 1;
+    }
+    buf[len] = 0;
+    f(buf.as_ptr(), len as i32)
+}
+
 /// Plays the embedded user open sound (`open_sound.wav`) asynchronously directly from read-only
 /// binary memory (zero heap allocation, zero runtime synthesis CPU).
 pub fn play_open_sound() {
