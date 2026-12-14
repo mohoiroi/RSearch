@@ -8,7 +8,7 @@
 [![Size](https://img.shields.io/badge/Portable-0.77%20MB-22C55E?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/download/v0.1/RSearch-win64.zip)
 
 [Tiếng Việt](#tiếng-việt) · [English](#english)  
-[Tải về / Download v0.1](https://github.com/mohoiroi/RSearch/releases/tag/v0.1)
+[Tải về / Download](https://github.com/mohoiroi/RSearch/releases/tag/v0.1)
 
 ---
 
