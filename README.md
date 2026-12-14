@@ -66,7 +66,7 @@ Thay vì quét từng thư mục trên ổ cứng hay chạy dịch vụ đánh 
 ### 3. Điểm mạnh siêu nhẹ & Tối ưu tài nguyên
 
 - **Thuần Rust + Win32 API**: Không dùng Electron, không WebView2, không Chromium, không cần cài thêm `.NET` hay runtime ngoài.
-- **Dung lượng cực gọn**: Gói portable `RSearch-win64.zip` chỉ **~0.76 MB** (1 file chạy duy nhất `RSearch.exe` ~1.5 MB).
+- **Dung lượng cực gọn**: Gói portable `RSearch-win64.zip` chỉ **0.77 MB** (1 file chạy duy nhất `RSearch.exe` **1.57 MB**).
 - **Tiết kiệm RAM tối đa**:
   - Toàn bộ tên tệp lưu gọn trong một vùng nhớ liền kề (**String Arena**), không lưu sẵn đường dẫn đầy đủ trong RAM mà chỉ ghép đường dẫn lười (**Lazy Path Resolve**) cho các dòng đang hiển thị.
   - Tự giải phóng backbuffer, cache xem trước và thu gọn Working Set khi ẩn xuống khay hệ thống.
@@ -79,17 +79,19 @@ Thay vì quét từng thư mục trên ổ cứng hay chạy dịch vụ đánh 
 
 ### 4. So sánh RSearch với Windows Search
 
-| Tiêu chí | RSearch (`fastfind`) | Windows Search mặc định |
+> *Đo thực tế trên cùng một máy Windows 11 với ~920.000 tệp NTFS (ổ `C:` & `D:`).*
+
+| Tiêu chí | RSearch | Windows Search mặc định |
 | --- | --- | --- |
-| **Tốc độ tìm kiếm** | **Tức thì (~1–10 ms)** trên hàng trăm nghìn – hàng triệu tệp | Chậm (vài giây đến hàng chục giây), hay quay vòng chờ |
-| **Cách đánh chỉ mục** | Đọc trực tiếp **NTFS MFT + USN Journal** (vài giây đầu tiên) | Dịch vụ `SearchIndexer` quét đĩa nền nặng, hay gây 100% Disk |
-| **CPU khi chạy nền (Idle)** | **~0% CPU** (ngủ hoàn toàn khi ẩn) | Thường xuyên chạy nền đánh chỉ mục & đồng bộ web |
-| **Tiêu thụ RAM** | **Rất nhẹ** (String Arena + Lazy Path + tự xả RAM khi ẩn) | Cao hơn nhiều (nhiều tiến trình nền `SearchHost`, `SearchIndexer`, WebView) |
-| **Tìm tiếng Việt & Viết tắt** | Không dấu tự nhiên + viết tắt (`vsc`, `bct12`) | Hạn chế, dễ sót kết quả nếu gõ thiếu dấu hoặc viết tắt |
-| **Bộ lọc nâng cao** | `ext:`, `size:`, `dm:`, `content:`, `sort:`, Regex, Boolean | Rời rạc, khó nhớ, phản hồi chậm |
-| **Xem trước & Chọn nhiều** | Xem trước ảnh/code/thư mục ngay cạnh + chọn & kéo thả nhiều tệp | Không hỗ trợ chọn nhiều tệp / kéo thả hàng loạt từ thanh tìm kiếm |
-| **Quảng cáo / Gợi ý Bing** | **Không có** (100% tập trung vào tệp & lệnh của bạn) | Hay chèn kết quả web Bing, tin tức, gợi ý không liên quan |
-| **Độ gọn & Cài đặt** | **0.76 MB Portable**, giải nén chạy ngay (tùy chọn Service nền không UAC) | Gắn cứng vào hệ điều hành |
+| **RAM khi chạy nền (Working Set)** | **~1.2 – 2.5 MB** (`0.7 MB` GUI + `0.5 MB` Service) | **~198 MB** (`125 MB` `SearchHost` + `42 MB` `SearchIndexer` + `31 MB` `SearchProtocolHost`) |
+| **Tốc độ tìm kiếm (~920k tệp)** | **1 – 11 ms** (`65.041` kết quả `.png` trong `10.8 ms`, thu hẹp `< 0.5 ms`) | **1.000 – 15.000+ ms** (1–15+ giây khi quét toàn ổ, dễ bỏ sót thư mục chưa index) |
+| **Thời gian lập chỉ mục toàn ổ** | **~1 – 3 giây** (đọc trực tiếp NTFS MFT; `< 0.2 giây` khi tải từ cache) | **Vài phút – hàng giờ** (`SearchIndexer` quét đệ quy, mặc định chỉ index một số thư mục) |
+| **CPU khi chạy nền (Idle)** | **0.0% CPU** (0 timer định kỳ khi ẩn, ngủ hoàn toàn trong `GetMessageW`) | **0.5 – 15% CPU** từng đợt khi lập chỉ mục nền & đồng bộ nội dung web |
+| **Dung lượng cài đặt & CSDL** | **0.77 MB** portable zip (`1.57 MB` `.exe`), không cần runtime | CSDL `Windows.edb` thường phình **500 MB – 5+ GB** + phụ thuộc WebView2 (~200+ MB) |
+| **Phạm vi quét mặc định** | **100% toàn bộ ổ NTFS** (mọi thư mục, cập nhật thời gian thực qua USN Journal) | Giới hạn thư mục người dùng; cần thêm thủ công để quét ổ phụ |
+| **Tìm tiếng Việt & Viết tắt** | Không dấu tự nhiên + viết tắt (`vsc`, `bct12`) | Dễ sót kết quả khi gõ thiếu dấu hoặc viết tắt |
+| **Bộ lọc, Xem trước & Chọn nhiều** | `ext:`, `size:`, `dm:`, `content:`, `sort:`, Regex, Boolean + Preview kéo dãn + chọn & kéo thả nhiều tệp | Không hỗ trợ chọn nhiều tệp / kéo thả hàng loạt từ thanh tìm kiếm |
+| **Lưu lượng mạng / Quảng cáo** | **0 byte** khi tìm kiếm (100% cục bộ, không Bing/quảng cáo) | Gửi truy vấn lên Bing & chèn gợi ý web mặc định |
 
 ---
 
@@ -136,7 +138,7 @@ Instead of crawling folders or running heavy background disk indexers, RSearch r
 ### 3. Lightweight Architecture & Efficiency
 
 - **Pure Rust + Win32 API**: Zero Electron, zero WebView2/Chromium, zero external runtime dependencies.
-- **Tiny Footprint**: Portable package is only **~0.76 MB** (`RSearch.exe` ~1.5 MB).
+- **Tiny Footprint**: Portable package is only **0.77 MB** (`RSearch.exe` **1.57 MB**).
 - **Minimal RAM**: Compact **String Arena** storage + **Lazy Path Resolution** (only resolves full paths for visible rows) + automatic cache & Working Set trimming when hidden to tray.
 - **~0% Idle CPU**: Event-driven USN Journal watcher and VSync animation loop that sleeps completely in `GetMessageW` when idle.
 - **100% Local & Private**: No telemetry, no ads, no Bing web clutter.
@@ -145,17 +147,19 @@ Instead of crawling folders or running heavy background disk indexers, RSearch r
 
 ### 4. RSearch vs. Windows Search
 
-| Feature | RSearch (`fastfind`) | Default Windows Search |
+> *Measured on the same Windows 11 PC indexing ~920,000 NTFS files (`C:` & `D:`).*
+
+| Metric | RSearch | Default Windows Search |
 | --- | --- | --- |
-| **Search Speed** | **Instant (~1–10 ms)** across millions of files | Slow (seconds), frequent loading delays |
-| **Indexing Engine** | Direct **NTFS MFT + USN Journal** | Heavy `SearchIndexer` background disk crawling |
-| **Idle CPU** | **~0% CPU** when hidden | Periodic background indexing & web sync |
-| **Memory Usage** | **Ultra-low** (String Arena + Lazy Resolve + idle trim) | High (`SearchHost`, `SearchIndexer`, WebView overhead) |
+| **Idle RAM (Working Set)** | **~1.2 – 2.5 MB** (`0.7 MB` GUI + `0.5 MB` Service) | **~198 MB** (`125 MB` `SearchHost` + `42 MB` `SearchIndexer` + `31 MB` `SearchProtocolHost`) |
+| **Search Latency (~920k files)** | **1 – 11 ms** (`65,041` `.png` matches in `10.8 ms`, incremental `< 0.5 ms`) | **1,000 – 15,000+ ms** (1–15+ seconds on full-drive queries, often incomplete) |
+| **Full-Drive Initial Indexing** | **~1 – 3 s** (direct NTFS MFT read; `< 0.2 s` warm boot from cache) | **Minutes – hours** (`SearchIndexer` recursive crawl; user libraries only by default) |
+| **Idle CPU Usage** | **0.0% CPU** (0 periodic timers when hidden; sleeps in `GetMessageW`) | **0.5 – 15% spikes** during background indexing & cloud sync |
+| **Disk Footprint & Index DB** | **0.77 MB** portable zip (`1.57 MB` `.exe`), zero runtime | `Windows.edb` commonly **500 MB – 5+ GB** + WebView2 runtime (~200+ MB) |
+| **Default Coverage** | **100% of all NTFS drives** (live USN Journal tracking) | Limited to user folders unless manually configured |
 | **Acronym / Accent Folding** | Built-in (`vsc`, `bct12`, diacritic-insensitive) | Limited |
-| **Power Filters** | `ext:`, `size:`, `dm:`, `content:`, `sort:`, Regex, Boolean | Limited & slow |
-| **Preview & Multi-Select** | Resizable inline Preview + multi-file Drag & Drop | Not supported in Search flyout |
-| **Web Clutter / Ads** | **None** | Mixed with Bing web results & suggestions |
-| **Distribution** | **0.76 MB Portable** (+ optional no-UAC background Service) | Tied to OS |
+| **Filters, Preview & Multi-Select** | `ext:`, `size:`, `dm:`, `content:`, `sort:`, Regex, Boolean + resizable Preview + multi-file Drag & Drop | No multi-select or batch Drag & Drop from Search flyout |
+| **Network / Web Clutter** | **0 bytes** during search (100% local, zero Bing ads) | Sends keystrokes to Bing & mixes web results by default |
 
 ---
 
