@@ -1,0 +1,18 @@
+[package]
+name = "fastfind-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+memchr = "2"
+parking_lot = "0.12"
+rayon = "1.10"
+regex = { version = "1", default-features = false, features = ["std", "perf-literal", "unicode-case", "unicode-perl"] }
+rustc-hash = "2.1"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+] }
