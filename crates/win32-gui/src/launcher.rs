@@ -17,6 +17,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
 };
 
+use crate::i18n::{is_en, tr};
 use crate::shell::to_wide_null;
 
 /// Built-in quick Windows system commands invoked from `/` menu.
@@ -491,7 +492,7 @@ fn search_windows_settings(query: &str, limit: usize) -> Vec<LauncherItem> {
             hits.push(LauncherItem {
                 title: s.title.to_owned(),
                 subtitle: s.uri.to_owned(),
-                kind_tag: "Cài đặt",
+                kind_tag: tr("Cài đặt", "Settings"),
                 icon_hint: "shell32.dll".to_owned(),
                 action: LauncherAction::OpenSetting(s.uri.to_owned()),
                 score,
@@ -514,11 +515,11 @@ pub fn build_web_items(query: &str) -> (Vec<LauncherItem>, Option<LauncherItem>)
     let lower = trimmed.to_ascii_lowercase();
     // 1. Explicit web search prefixes
     let prefix_targets: &[(&str, &str, &str)] = &[
-        ("g:", "Tìm trên Google", "https://www.google.com/search?q="),
-        ("gg:", "Tìm trên Google", "https://www.google.com/search?q="),
-        ("yt:", "Tìm trên YouTube", "https://www.youtube.com/results?search_query="),
-        ("wiki:", "Tìm trên Wikipedia", "https://vi.wikipedia.org/w/index.php?search="),
-        ("ddg:", "Tìm trên DuckDuckGo", "https://duckduckgo.com/?q="),
+        ("g:", tr("Tìm trên Google", "Search Google"), "https://www.google.com/search?q="),
+        ("gg:", tr("Tìm trên Google", "Search Google"), "https://www.google.com/search?q="),
+        ("yt:", tr("Tìm trên YouTube", "Search YouTube"), "https://www.youtube.com/results?search_query="),
+        ("wiki:", tr("Tìm trên Wikipedia", "Search Wikipedia"), tr("https://vi.wikipedia.org/w/index.php?search=", "https://en.wikipedia.org/w/index.php?search=")),
+        ("ddg:", tr("Tìm trên DuckDuckGo", "Search DuckDuckGo"), "https://duckduckgo.com/?q="),
     ];
     for &(pfx, label, base_url) in prefix_targets {
         if let Some(rest) = lower.strip_prefix(pfx) {
@@ -549,7 +550,7 @@ pub fn build_web_items(query: &str) -> (Vec<LauncherItem>, Option<LauncherItem>)
         };
         return (
             vec![LauncherItem {
-                title: format!("Mở trang web: {trimmed}"),
+                title: format!("{}: {trimmed}", tr("Mở trang web", "Open website")),
                 subtitle: url.clone(),
                 kind_tag: "Web",
                 icon_hint: ".html".to_owned(),
@@ -574,8 +575,8 @@ pub fn build_web_items(query: &str) -> (Vec<LauncherItem>, Option<LauncherItem>)
     if !has_file_syntax {
         let url = google_search_url(trimmed);
         let fallback = LauncherItem {
-            title: format!("Tìm trên Google: {trimmed}"),
-            subtitle: "Nhấn Enter hoặc Shift+Enter để mở trình duyệt".to_owned(),
+            title: format!("{}: {trimmed}", tr("Tìm trên Google", "Search Google")),
+            subtitle: tr("Nhấn Enter hoặc Shift+Enter để mở trình duyệt", "Press Enter or Shift+Enter to open in browser").to_owned(),
             kind_tag: "Web",
             icon_hint: ".html".to_owned(),
             action: LauncherAction::OpenUrl(url),
@@ -649,7 +650,7 @@ pub fn search_launcher(
         let formatted = format_calc_number(val);
         top.push(LauncherItem {
             title: format!("= {formatted}"),
-            subtitle: format!("{trimmed}  (Enter để sao chép kết quả)"),
+            subtitle: format!("{trimmed}  ({})", tr("Enter để sao chép kết quả", "Press Enter to copy result")),
             kind_tag: "Tính toán",
             icon_hint: "calc.exe".to_owned(),
             action: LauncherAction::CopyCalc(formatted),
@@ -753,13 +754,41 @@ const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { cmd: "/wikipedia", title: "/wikipedia — Tra cứu Wikipedia", subtitle: "Tìm bài viết trên Wikipedia tiếng Việt", keywords: "wikipedia wiki tra cuu", action: SlashAction::Fill("wiki: ") },
 ];
 
-/// Returns Vietnamese `/` quick commands filtered by diacritic-insensitive match.
+const SLASH_COMMANDS_EN: &[SlashCmd] = &[
+    SlashCmd { cmd: "/settings", title: "/settings — Open RSearch Settings", subtitle: "Customize hotkey, theme, single-click & background Service (Ctrl+P)", keywords: "cai dat cd setting settings options preferences", action: SlashAction::Options },
+    SlashCmd { cmd: "/content", title: "/content — Search text inside files", subtitle: "Find text inside .txt, .md, .rs, .js, .json, .csv, .log...", keywords: "noi dung content inside text code grep", action: SlashAction::Fill("content:") },
+    SlashCmd { cmd: "/docs", title: "/docs — Filter Documents", subtitle: "PDF, Word, Excel, PowerPoint, Markdown, TXT...", keywords: "tai lieu doc docs document pdf word excel ppt", action: SlashAction::Fill("doc: ") },
+    SlashCmd { cmd: "/images", title: "/images — Filter Images", subtitle: "JPG, PNG, WEBP, SVG, HEIC, PSD...", keywords: "anh hinh anh pic image images photo jpg png", action: SlashAction::Fill("pic: ") },
+    SlashCmd { cmd: "/videos", title: "/videos — Filter Videos", subtitle: "MP4, MKV, MOV, AVI, WEBM...", keywords: "video videos movie clip mp4 mkv", action: SlashAction::Fill("video: ") },
+    SlashCmd { cmd: "/audio", title: "/audio — Filter Music & Audio", subtitle: "MP3, FLAC, WAV, M4A, OGG...", keywords: "am thanh nhac audio music mp3", action: SlashAction::Fill("audio: ") },
+    SlashCmd { cmd: "/archives", title: "/archives — Filter Archives", subtitle: "ZIP, RAR, 7Z, TAR, GZ...", keywords: "file nen archive archives zip rar 7z", action: SlashAction::Fill("zip: ") },
+    SlashCmd { cmd: "/folders", title: "/folders — Folders only", subtitle: "Show folders / directories only", keywords: "thu muc folder folders dir directory", action: SlashAction::Fill("folder: ") },
+    SlashCmd { cmd: "/apps", title: "/apps — Executables only", subtitle: "EXE, MSI, BAT, LNK, CMD...", keywords: "ung dung phan mem exe app apps", action: SlashAction::Fill("exe: ") },
+    SlashCmd { cmd: "/today", title: "/today — Modified today", subtitle: "Find files created or modified today", keywords: "hom nay today recent latest", action: SlashAction::Fill("dm:today ") },
+    SlashCmd { cmd: "/week", title: "/week — Modified this week", subtitle: "Find files modified in the last 7 days", keywords: "tuan nay week thisweek 7 days", action: SlashAction::Fill("dm:thisweek ") },
+    SlashCmd { cmd: "/large", title: "/large — Large files > 50 MB", subtitle: "Quickly find files larger than 50 MB", keywords: "file lon large big size 50mb", action: SlashAction::Fill("size:>50mb ") },
+    SlashCmd { cmd: "/huge", title: "/huge — Huge files > 500 MB", subtitle: "Quickly find files larger than 500 MB", keywords: "rat lon huge giant 500mb gb", action: SlashAction::Fill("size:>500mb ") },
+    SlashCmd { cmd: "/newest", title: "/newest — Sort by newest modified", subtitle: "Sort results by most recently modified (sort:dm)", keywords: "moi sort dm date newest recent", action: SlashAction::Fill("sort:dm ") },
+    SlashCmd { cmd: "/largest", title: "/largest — Sort by largest size", subtitle: "Sort results by descending file size (sort:size)", keywords: "nang largest biggest sort size", action: SlashAction::Fill("sort:size ") },
+    SlashCmd { cmd: "/a-z", title: "/a-z — Sort alphabetically A–Z", subtitle: "Sort results alphabetically by name (sort:name)", keywords: "az a-z name sort alpha", action: SlashAction::Fill("sort:name ") },
+    SlashCmd { cmd: "/lock", title: "/lock — Lock Windows", subtitle: "Lock your Windows session immediately", keywords: "khoa may lock screen", action: SlashAction::System(SystemCommand::Lock) },
+    SlashCmd { cmd: "/sleep", title: "/sleep — Sleep PC", subtitle: "Put your computer into Sleep mode", keywords: "ngu sleep suspend", action: SlashAction::System(SystemCommand::Sleep) },
+    SlashCmd { cmd: "/screenoff", title: "/screenoff — Turn off display", subtitle: "Turn off monitor immediately (move mouse to wake)", keywords: "tat man hinh monitor screen off", action: SlashAction::System(SystemCommand::MonitorOff) },
+    SlashCmd { cmd: "/emptybin", title: "/emptybin — Empty Recycle Bin", subtitle: "Show Windows confirmation to empty the Recycle Bin", keywords: "don thung rac recycle bin empty trash", action: SlashAction::System(SystemCommand::EmptyRecycleBin) },
+    SlashCmd { cmd: "/terminal", title: "/terminal — Open Terminal", subtitle: "Launch Windows Terminal / PowerShell", keywords: "mo terminal powershell cmd wt", action: SlashAction::System(SystemCommand::OpenTerminal) },
+    SlashCmd { cmd: "/google", title: "/google — Search Google", subtitle: "Open a Google search in your browser", keywords: "google web search gg", action: SlashAction::Fill("g: ") },
+    SlashCmd { cmd: "/youtube", title: "/youtube — Search YouTube", subtitle: "Search videos on YouTube", keywords: "youtube yt video", action: SlashAction::Fill("yt: ") },
+    SlashCmd { cmd: "/wiki", title: "/wiki — Search Wikipedia", subtitle: "Look up articles on Wikipedia", keywords: "wikipedia wiki lookup", action: SlashAction::Fill("wiki: ") },
+];
+
+/// Returns `/` quick commands filtered by diacritic-insensitive match (Vietnamese or English).
 pub fn search_slash_commands(query: &str) -> Vec<LauncherItem> {
     let raw = query.trim().trim_start_matches('/');
     let q = fold_diacritics(raw).to_lowercase();
     let mut out = Vec::new();
+    let list = if is_en() { SLASH_COMMANDS_EN } else { SLASH_COMMANDS };
 
-    for (idx, c) in SLASH_COMMANDS.iter().enumerate() {
+    for (idx, c) in list.iter().enumerate() {
         let score = if q.is_empty() {
             200 - (idx as i32)
         } else {
@@ -779,9 +808,9 @@ pub fn search_slash_commands(query: &str) -> Vec<LauncherItem> {
             continue;
         }
         let (kind_tag, action) = match c.action {
-            SlashAction::Fill(pfx) => ("Lệnh nhanh", LauncherAction::FillQuery(pfx.to_owned())),
-            SlashAction::Options => ("Lệnh nhanh", LauncherAction::OpenOptions),
-            SlashAction::System(cmd) => ("Hệ thống", LauncherAction::RunSystem(cmd)),
+            SlashAction::Fill(pfx) => (tr("Lệnh nhanh", "Command"), LauncherAction::FillQuery(pfx.to_owned())),
+            SlashAction::Options => (tr("Lệnh nhanh", "Command"), LauncherAction::OpenOptions),
+            SlashAction::System(cmd) => (tr("Hệ thống", "System"), LauncherAction::RunSystem(cmd)),
         };
         out.push(LauncherItem {
             title: c.title.to_owned(),
@@ -977,19 +1006,20 @@ impl FrecencyStore {
                 }
                 file_is_dir = is_dir;
             }
+            let recent_tag = tr("Gần đây", "Recent");
             let (kind_tag, icon_hint, action) = match e.kind {
                 FRECENCY_KIND_APP => (
-                    "Gần đây",
+                    recent_tag,
                     e.target.clone(),
                     LauncherAction::OpenApp(e.target.clone()),
                 ),
                 FRECENCY_KIND_SETTING => (
-                    "Gần đây",
+                    recent_tag,
                     "shell32.dll".to_owned(),
                     LauncherAction::OpenSetting(e.target.clone()),
                 ),
                 _ => (
-                    "Gần đây",
+                    recent_tag,
                     if file_is_dir { "dir" } else { "file" }.to_owned(),
                     LauncherAction::OpenFile(e.target.clone()),
                 ),

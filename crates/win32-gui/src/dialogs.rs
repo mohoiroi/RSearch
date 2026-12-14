@@ -46,6 +46,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_VISIBLE,
 };
 
+use crate::i18n::{is_en, set_lang, tr, Lang};
 use crate::layout::{scale_px, BoxRect};
 use crate::service::{launch_elevated_service_action, query_service_status, ServiceStatusKind};
 use crate::settings::{
@@ -538,6 +539,7 @@ enum OptHover {
     Accent(usize),
     AccentCustom,
     ThemeMode(u8),
+    Lang(u8),
     ResetSizeBtn,
     BookmarkAdd,
     BookmarkDel(usize),
@@ -579,6 +581,7 @@ struct OptionsDialogState<'a> {
     ui_toggle_anim: [f32; 8],
     slider_anim: [f32; 4],
     theme_mode_anim_x: f32,
+    lang_anim_x: f32,
     view_h: i32,
     content_heights: [i32; 5],
     hover: OptHover,
@@ -595,6 +598,7 @@ struct OptionsDialogState<'a> {
     content_x: i32,
     content_w: i32,
     nav_rects: [BoxRect; 5],
+    lang_rects: [BoxRect; 2],
     gen_toggle_rects: [BoxRect; 7],
     btn_one_click_cfg: BoxRect,
     btn_sound_test: BoxRect,
@@ -877,6 +881,18 @@ impl OptionsDialogState<'_> {
             need_repaint = true;
         }
 
+        // 7. Sliding Language active pill (Tiếng Việt / English)
+        let target_lg_x = self.lang_rects[(self.settings.language as usize).min(1)].x as f32;
+        if (target_lg_x - self.lang_anim_x).abs() > 0.01 {
+            if (target_lg_x - self.lang_anim_x).abs() > 0.1 {
+                self.lang_anim_x += (target_lg_x - self.lang_anim_x) * smooth_k(18.0);
+                running = true;
+            } else {
+                self.lang_anim_x = target_lg_x;
+            }
+            need_repaint = true;
+        }
+
         if edits_moved {
             self.sync_tab_visibility();
         }
@@ -1006,6 +1022,11 @@ impl OptionsDialogState<'_> {
         let cy = y + self.scroll_y;
         match self.active_tab {
             0 => {
+                for (i, &r) in self.lang_rects.iter().enumerate() {
+                    if pt_in(x, cy, r) {
+                        return OptHover::Lang(i as u8);
+                    }
+                }
                 if pt_in(x, cy, self.btn_one_click_cfg) {
                     return OptHover::OneClickCfgBtn;
                 }
@@ -1196,6 +1217,8 @@ impl OptionsDialogState<'_> {
         self.settings.font_delta = def.font_delta;
         self.settings.window_opacity = def.window_opacity;
         self.settings.theme_mode = def.theme_mode;
+        self.settings.language = def.language;
+        set_lang(Lang::from_u8(self.settings.language));
         self.settings.accent_preset = def.accent_preset;
         self.settings.custom_accent = def.custom_accent;
         self.settings.hotkey_mods = def.hotkey_mods;
@@ -1277,7 +1300,7 @@ pub fn show_options_dialog(
     let dlg_h = scale_px(530, dpi);
     let (x, y) = center_on_monitor(owner, dlg_w, dlg_h);
 
-    let title = to_wide_null("Cài đặt RSearch");
+    let title = to_wide_null(tr("Cài đặt RSearch", "RSearch Settings"));
     // SAFETY: Creating Windows 11 Settings-style modal options window.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -1335,7 +1358,7 @@ pub fn show_options_dialog(
     let btn_close = BoxRect::new(cw - pad_x - scale_px(84, dpi), btn_y, scale_px(84, dpi), btn_h);
     let view_h = (ch - footer_h).max(120);
     let content_heights = [
-        scale_px(534, dpi), // Tab 0: Chung
+        scale_px(580, dpi), // Tab 0: Chung / General (+46px Language row)
         scale_px(712, dpi), // Tab 1: Giao diện
         scale_px(628, dpi), // Tab 2: Định dạng + Bookmarks
         scale_px(330, dpi), // Tab 3: Dịch vụ + Dữ liệu & Sao lưu
@@ -1344,11 +1367,20 @@ pub fn show_options_dialog(
 
     let edit_cls = to_wide_null("EDIT");
 
-    // Tab 0 (Chung): Card 1 (y = 44..394) — 7 two-line MKey toggle rows (50px each) + inline action buttons
+    // Tab 0 (Chung): Card 1 (y = 44..440) — Language segmented pill (46px) + 7 two-line toggle rows (50px each)
+    let lg_w = scale_px(96, dpi);
+    let lg_h = scale_px(26, dpi);
+    let lg_gap = scale_px(8, dpi);
+    let lg_start_x = content_x + content_w - card_pad - (lg_w * 2 + lg_gap);
+    let lang_rects = [
+        BoxRect::new(lg_start_x, scale_px(54, dpi), lg_w, lg_h),
+        BoxRect::new(lg_start_x + lg_w + lg_gap, scale_px(54, dpi), lg_w, lg_h),
+    ];
+
     let row_h = scale_px(50, dpi);
     let mut gen_toggle_rects = [BoxRect::new(0, 0, 0, 0); 7];
     for i in 0..7 {
-        gen_toggle_rects[i] = BoxRect::new(content_x, scale_px(44, dpi) + (i as i32) * row_h, content_w, row_h);
+        gen_toggle_rects[i] = BoxRect::new(content_x, scale_px(90, dpi) + (i as i32) * row_h, content_w, row_h);
     }
     let cfg_w = scale_px(76, dpi);
     let test_w = scale_px(54, dpi);
@@ -1366,12 +1398,12 @@ pub fn show_options_dialog(
         test_h,
     );
 
-    // Tab 0 (Chung): Card 2 (y = 410..518) — Hotkey recorder + Excludes input
+    // Tab 0 (Chung): Card 2 (y = 456..564) — Hotkey recorder + Excludes input
     let hk_reset_w = scale_px(74, dpi);
     let hk_gap = scale_px(10, dpi);
     let hk_box_w = scale_px(164, dpi);
     let hk_h = scale_px(30, dpi);
-    let hk_y = scale_px(422, dpi);
+    let hk_y = scale_px(468, dpi);
     let hotkey_reset_btn = BoxRect::new(content_x + content_w - card_pad - hk_reset_w, hk_y, hk_reset_w, hk_h);
     let hotkey_box = BoxRect::new(hotkey_reset_btn.x - hk_gap - hk_box_w, hk_y, hk_box_w, hk_h);
 
@@ -1381,13 +1413,13 @@ pub fn show_options_dialog(
     let excl_browse_gap = scale_px(8, dpi);
     let btn_excludes_browse = BoxRect::new(
         content_x + content_w - card_pad - excl_browse_w,
-        scale_px(476, dpi),
+        scale_px(522, dpi),
         excl_browse_w,
         scale_px(30, dpi),
     );
     let edit_excludes_base = BoxRect::new(
         content_x + card_pad + excl_lbl_w + scale_px(10, dpi),
-        scale_px(479, dpi),
+        scale_px(525, dpi),
         (content_w - card_pad * 2 - excl_lbl_w - excl_browse_w - excl_browse_gap - scale_px(20, dpi))
             .max(120),
         scale_px(24, dpi),
@@ -1565,8 +1597,20 @@ pub fn show_options_dialog(
         scale_px(28, dpi),
     );
     let init_upd_status = match available_update.as_ref() {
-        Some(info) => format!("Có phiên bản mới: {} (GitHub)", info.tag_name),
-        None => format!("Phiên bản hiện tại: v{CURRENT_VERSION}"),
+        Some(info) => {
+            if is_en() {
+                format!("New version available: {} (GitHub)", info.tag_name)
+            } else {
+                format!("Có phiên bản mới: {} (GitHub)", info.tag_name)
+            }
+        }
+        None => {
+            if is_en() {
+                format!("Current version: v{CURRENT_VERSION}")
+            } else {
+                format!("Phiên bản hiện tại: v{CURRENT_VERSION}")
+            }
+        }
     };
 
     let colors = DlgColors::for_mode(init_light);
@@ -1620,6 +1664,7 @@ pub fn show_options_dialog(
             ]
         },
         theme_mode_anim_x: theme_mode_rects[(current.theme_mode as usize).min(2)].x as f32,
+        lang_anim_x: lang_rects[(current.language as usize).min(1)].x as f32,
         view_h,
         content_heights,
         hover: OptHover::None,
@@ -1636,6 +1681,7 @@ pub fn show_options_dialog(
         content_x,
         content_w,
         nav_rects,
+        lang_rects,
         gen_toggle_rects,
         btn_one_click_cfg,
         btn_sound_test,
@@ -1717,7 +1763,7 @@ pub fn show_options_dialog(
                         mods |= 0x0008;
                     }
                     if mods == 0 && !(0x70..=0x7B).contains(&vk) {
-                        dlg_state.hotkey_hint = Some("Cần kèm Ctrl/Alt/Shift/Win hoặc F1–F12");
+                        dlg_state.hotkey_hint = Some(tr("Cần kèm Ctrl/Alt/Shift/Win hoặc F1–F12", "Requires Ctrl/Alt/Shift/Win or F1–F12"));
                         InvalidateRect(hwnd, ptr::null(), 0);
                         return true;
                     }
@@ -1974,7 +2020,22 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
         if let Some(cv) = GdipCanvas::begin(hdc) {
             match state.active_tab {
                 0 => {
-                    cv.round_rect_f(cx as f32, y_of_f(44), cw_inner as f32, scale_px(50 * 7, dpi) as f32, card_r, c.bg_card, Some(c.border_card));
+                    cv.round_rect_f(cx as f32, y_of_f(44), cw_inner as f32, scale_px(46 + 50 * 7, dpi) as f32, card_r, c.bg_card, Some(c.border_card));
+                    let lg_radius = scale_px(7, dpi) as f32;
+                    for i in 0..2 {
+                        let r = state.lang_rects[i];
+                        let hov = state.hover == OptHover::Lang(i as u8);
+                        cv.round_rect_f(r.x as f32, r.y as f32 + sy_f, r.w as f32, r.h as f32, lg_radius, if hov { c.btn_hover } else { c.btn_bg }, Some(c.border_card));
+                    }
+                    cv.round_rect_f(
+                        state.lang_anim_x,
+                        state.lang_rects[0].y as f32 + sy_f,
+                        state.lang_rects[0].w as f32,
+                        state.lang_rects[0].h as f32,
+                        lg_radius,
+                        c.mono_accent,
+                        None,
+                    );
                     for i in 0..7 {
                         let r = state.gen_toggle_rects[i];
                         let ry = r.y as f32 + sy_f;
@@ -1985,7 +2046,7 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                     cv_btn_bg(&cv, state.btn_one_click_cfg, sy_f, false, state.hover == OptHover::OneClickCfgBtn, c.mono_accent, dpi, &c);
                     cv_btn_bg(&cv, state.btn_sound_test, sy_f, false, state.hover == OptHover::SoundTestBtn, c.mono_accent, dpi, &c);
 
-                    let c2_y = y_of_f(410);
+                    let c2_y = y_of_f(456);
                     let c2_h = scale_px(108, dpi) as f32;
                     if c2_y + c2_h >= 0.0 && c2_y <= view_h_f {
                         cv.round_rect_f(cx as f32, c2_y, cw_inner as f32, c2_h, card_r, c.bg_card, Some(c.border_card));
@@ -2018,7 +2079,7 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                         let ex_frame_w = (state.btn_excludes_browse.x - scale_px(8, dpi) - (cx + card_pad + excl_lbl_w)).max(120);
                         cv.round_rect_f(
                             (cx + card_pad + excl_lbl_w) as f32,
-                            y_of_f(473),
+                            y_of_f(519),
                             ex_frame_w as f32,
                             scale_px(36, dpi) as f32,
                             scale_px(7, dpi) as f32,
@@ -2196,15 +2257,46 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
 
         match state.active_tab {
             0 => {
-                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(18), cx + cw_inner, "Hoạt động & Hệ thống", dpi, theme, &c);
+                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(18), cx + cw_inner, tr("Hoạt động & Hệ thống", "General & System"), dpi, theme, &c);
+
+                // Language switcher row (y = 44..90)
+                if y_of(90) >= 0 && y_of(44) <= view_h {
+                    SelectObject(hdc, theme.font_ui);
+                    SetTextColor(hdc, c.text_primary);
+                    let mut lgl = RECT {
+                        left: cx + card_pad,
+                        top: y_of(44),
+                        right: state.lang_rects[0].x - scale_px(10, dpi),
+                        bottom: y_of(90),
+                    };
+                    with_wide_stack(tr("Ngôn ngữ", "Language"), |p, len| {
+                        DrawTextW(hdc, p, len, &mut lgl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    });
+                    let lang_labels = ["Tiếng Việt", "English"];
+                    for (i, &lbl) in lang_labels.iter().enumerate() {
+                        let active = state.settings.language as usize == i;
+                        let r = shift_rect(state.lang_rects[i], sy);
+                        SelectObject(hdc, if active { theme.font_ui_semibold } else { theme.font_ui });
+                        SetTextColor(hdc, if active { contrast_on_color(c.mono_accent) } else { c.text_primary });
+                        let mut wr = to_win_rect(r);
+                        with_wide_stack(lbl, |p, len| {
+                            DrawTextW(hdc, p, len, &mut wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        });
+                    }
+                    let op_lg = SelectObject(hdc, div_p);
+                    MoveToEx(hdc, cx + card_pad, y_of(90), ptr::null_mut());
+                    LineTo(hdc, cx + cw_inner - card_pad, y_of(90));
+                    SelectObject(hdc, op_lg);
+                }
+
                 let gen_rows: [(&str, &str); 7] = [
-                    ("Chạy nền khi đóng", "Ẩn xuống khay hệ thống thay vì thoát hẳn"),
-                    ("Hiện icon khay hệ thống", "Hiển thị biểu tượng RSearch trên taskbar"),
-                    ("Khởi động cùng Windows", "Tự động mở ẩn RSearch khi đăng nhập"),
-                    ("Menu chuột phải Explorer", "Hiện khi chuột phải thư mục/ổ (Win 11: Shift + chuột phải)"),
-                    ("Luôn hiện trên cùng", "Giữ thanh tìm kiếm nổi trên mọi cửa sổ"),
-                    ("Mở một chạm", "Ấn 1 lần để mở ngay ứng dụng, tệp, cài đặt..."),
-                    ("Âm thanh khi mở", "Phát âm thanh nhẹ mỗi khi gọi RSearch"),
+                    (tr("Chạy nền khi đóng", "Run in background on close"), tr("Ẩn xuống khay hệ thống thay vì thoát hẳn", "Minimize to system tray instead of exiting")),
+                    (tr("Hiện icon khay hệ thống", "Show system tray icon"), tr("Hiển thị biểu tượng RSearch trên taskbar", "Display the RSearch icon in the taskbar tray")),
+                    (tr("Khởi động cùng Windows", "Start with Windows"), tr("Tự động mở ẩn RSearch khi đăng nhập", "Launch RSearch silently when you sign in")),
+                    (tr("Menu chuột phải Explorer", "Explorer context menu"), tr("Hiện khi chuột phải thư mục/ổ (Win 11: Shift + chuột phải)", "Show on folder/drive right-click (Win 11: Shift + right-click)")),
+                    (tr("Luôn hiện trên cùng", "Always on top"), tr("Giữ thanh tìm kiếm nổi trên mọi cửa sổ", "Keep the search bar above all other windows")),
+                    (tr("Mở một chạm", "Single-click to open"), tr("Ấn 1 lần để mở ngay ứng dụng, tệp, cài đặt...", "Open apps, files, settings with a single click")),
+                    (tr("Âm thanh khi mở", "Open sound effect"), tr("Phát âm thanh nhẹ mỗi khi gọi RSearch", "Play a subtle sound when summoning RSearch")),
                 ];
                 for (i, &(label, sub)) in gen_rows.iter().enumerate() {
                     let r = shift_rect(state.gen_toggle_rects[i], sy);
@@ -2212,20 +2304,21 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                         draw_toggle_label(hdc, r, label, sub, i + 1 < gen_rows.len(), div_p, dpi, theme, &c);
                     }
                 }
-                draw_btn_label(hdc, shift_rect(state.btn_one_click_cfg, sy), "Tùy chỉnh", false, state.hover == OptHover::OneClickCfgBtn, c.mono_accent, theme, &c);
-                draw_btn_label(hdc, shift_rect(state.btn_sound_test, sy), "Thử", false, state.hover == OptHover::SoundTestBtn, c.mono_accent, theme, &c);
+                draw_btn_label(hdc, shift_rect(state.btn_one_click_cfg, sy), tr("Tùy chỉnh", "Configure"), false, state.hover == OptHover::OneClickCfgBtn, c.mono_accent, theme, &c);
+                draw_btn_label(hdc, shift_rect(state.btn_sound_test, sy), tr("Thử", "Test"), false, state.hover == OptHover::SoundTestBtn, c.mono_accent, theme, &c);
 
-                if y_of(410) <= view_h && y_of(518) >= 0 {
+                if y_of(456) <= view_h && y_of(564) >= 0 {
                     SelectObject(hdc, theme.font_ui);
                     SetTextColor(hdc, c.text_primary);
                     let mut hkl = RECT {
                         left: cx + card_pad,
-                        top: y_of(410),
+                        top: y_of(456),
                         right: state.hotkey_box.x - scale_px(10, dpi),
-                        bottom: y_of(464),
+                        bottom: y_of(510),
                     };
-                    let hkw = to_wide_null("Phím tắt gọi nhanh");
-                    DrawTextW(hdc, hkw.as_ptr(), (hkw.len() - 1) as i32, &mut hkl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    with_wide_stack(tr("Phím tắt gọi nhanh", "Global hotkey"), |p, len| {
+                        DrawTextW(hdc, p, len, &mut hkl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    });
 
                     let hkb = shift_rect(state.hotkey_box, sy);
                     let hk_pad = scale_px(10, dpi);
@@ -2234,36 +2327,39 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                         SelectObject(hdc, theme.font_small);
                         let (msg, col) = match state.hotkey_hint {
                             Some(h) => (h, if c.is_light { rgb(180, 100, 0) } else { rgb(252, 211, 77) }),
-                            None => ("Nhấn phím... (Esc)", c.mono_accent),
+                            None => (tr("Nhấn phím... (Esc)", "Press keys... (Esc)"), c.mono_accent),
                         };
                         SetTextColor(hdc, col);
-                        let w = to_wide_null(msg);
-                        DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut hk_in, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        with_wide_stack(msg, |p, len| {
+                            DrawTextW(hdc, p, len, &mut hk_in, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        });
                     } else {
                         SelectObject(hdc, theme.font_ui_semibold);
                         SetTextColor(hdc, c.text_primary);
-                        let w = to_wide_null(&hk_str);
-                        DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut hk_in, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        with_wide_stack(&hk_str, |p, len| {
+                            DrawTextW(hdc, p, len, &mut hk_in, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        });
                     }
-                    draw_btn_label(hdc, shift_rect(state.hotkey_reset_btn, sy), "Đặt lại", false, state.hover == OptHover::HotkeyReset, c.mono_accent, theme, &c);
+                    draw_btn_label(hdc, shift_rect(state.hotkey_reset_btn, sy), tr("Đặt lại", "Reset"), false, state.hover == OptHover::HotkeyReset, c.mono_accent, theme, &c);
 
                     let op2 = SelectObject(hdc, div_p);
-                    MoveToEx(hdc, cx + card_pad, y_of(464), ptr::null_mut());
-                    LineTo(hdc, cx + cw_inner - card_pad, y_of(464));
+                    MoveToEx(hdc, cx + card_pad, y_of(510), ptr::null_mut());
+                    LineTo(hdc, cx + cw_inner - card_pad, y_of(510));
                     SelectObject(hdc, op2);
 
                     let excl_lbl_w = scale_px(82, dpi);
                     SelectObject(hdc, theme.font_ui);
                     SetTextColor(hdc, c.text_secondary);
-                    let mut exl = RECT { left: cx + card_pad, top: y_of(464), right: cx + card_pad + excl_lbl_w, bottom: y_of(518) };
-                    let exw = to_wide_null("Bỏ qua (;)");
-                    DrawTextW(hdc, exw.as_ptr(), (exw.len() - 1) as i32, &mut exl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                    draw_btn_label(hdc, shift_rect(state.btn_excludes_browse, sy), "Duyệt...", false, state.hover == OptHover::ExcludesBrowseBtn, c.mono_accent, theme, &c);
+                    let mut exl = RECT { left: cx + card_pad, top: y_of(510), right: cx + card_pad + excl_lbl_w, bottom: y_of(564) };
+                    with_wide_stack(tr("Bỏ qua (;)", "Exclude (;)"), |p, len| {
+                        DrawTextW(hdc, p, len, &mut exl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    });
+                    draw_btn_label(hdc, shift_rect(state.btn_excludes_browse, sy), tr("Duyệt...", "Browse..."), false, state.hover == OptHover::ExcludesBrowseBtn, c.mono_accent, theme, &c);
                 }
             }
             1 => {
                 if y_of(326) >= 0 && y_of(16) <= view_h {
-                    draw_section_label(hdc, cx + scale_px(2, dpi), y_of(16), cx + cw_inner, "Kích thước & Màu chủ đề", dpi, theme, &c);
+                    draw_section_label(hdc, cx + scale_px(2, dpi), y_of(16), cx + cw_inner, tr("Kích thước & Màu chủ đề", "Size & Theme"), dpi, theme, &c);
                     let opacity_pct = ((state.settings.window_opacity as f64 / 255.0) * 100.0).round() as i32;
                     let font_lbl = if state.settings.font_delta > 0 {
                         format!("+{}", state.settings.font_delta)
@@ -2271,10 +2367,10 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                         format!("{}", state.settings.font_delta)
                     };
                     let rows: [(&str, String); 4] = [
-                        ("Độ rộng thanh tìm kiếm", format!("{} px", state.settings.search_width)),
-                        ("Cỡ biểu tượng", format!("{} px", state.settings.icon_size)),
-                        ("Cỡ chữ", font_lbl),
-                        ("Độ mờ nền", format!("{opacity_pct}%")),
+                        (tr("Độ rộng thanh tìm kiếm", "Search bar width"), format!("{} px", state.settings.search_width)),
+                        (tr("Cỡ biểu tượng", "Icon size"), format!("{} px", state.settings.icon_size)),
+                        (tr("Cỡ chữ", "Font size"), font_lbl),
+                        (tr("Độ mờ nền", "Background opacity"), format!("{opacity_pct}%")),
                     ];
                     for (i, (lbl, txt)) in rows.iter().enumerate() {
                         let rc = shift_rect(state.sliders[i], sy);
@@ -2282,14 +2378,16 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                         SelectObject(hdc, theme.font_ui);
                         SetTextColor(hdc, c.text_primary);
                         let mut lrc = RECT { left: rc.x, top: top_y, right: rc.right() - scale_px(72, dpi), bottom: rc.y };
-                        let lw = to_wide_null(lbl);
-                        DrawTextW(hdc, lw.as_ptr(), (lw.len() - 1) as i32, &mut lrc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+                        with_wide_stack(lbl, |p, len| {
+                            DrawTextW(hdc, p, len, &mut lrc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+                        });
 
                         SelectObject(hdc, theme.font_ui_semibold);
                         SetTextColor(hdc, c.mono_accent);
                         let mut vrc = RECT { left: rc.right() - scale_px(72, dpi), top: top_y, right: rc.right(), bottom: rc.y };
-                        let vw = to_wide_null(txt);
-                        DrawTextW(hdc, vw.as_ptr(), (vw.len() - 1) as i32, &mut vrc, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+                        with_wide_stack(txt, |p, len| {
+                            DrawTextW(hdc, p, len, &mut vrc, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+                        });
                     }
 
                     let op2 = SelectObject(hdc, div_p);
@@ -2309,54 +2407,59 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                         right: state.btn_reset_size.x - scale_px(10, dpi),
                         bottom: y_of(242),
                     };
-                    let rsw = to_wide_null("Đặt lại kích thước");
-                    DrawTextW(hdc, rsw.as_ptr(), (rsw.len() - 1) as i32, &mut rsl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                    draw_btn_label(hdc, shift_rect(state.btn_reset_size, sy), "Đặt lại", false, state.hover == OptHover::ResetSizeBtn, c.mono_accent, theme, &c);
+                    with_wide_stack(tr("Đặt lại kích thước", "Reset window size"), |p, len| {
+                        DrawTextW(hdc, p, len, &mut rsl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    });
+                    draw_btn_label(hdc, shift_rect(state.btn_reset_size, sy), tr("Đặt lại", "Reset"), false, state.hover == OptHover::ResetSizeBtn, c.mono_accent, theme, &c);
 
                     SelectObject(hdc, theme.font_ui);
                     SetTextColor(hdc, c.text_primary);
                     let mut acl = RECT { left: cx + card_pad, top: y_of(242), right: state.accent_rects[0].x - scale_px(10, dpi), bottom: y_of(284) };
-                    let acw = to_wide_null("Màu chủ đề");
-                    DrawTextW(hdc, acw.as_ptr(), (acw.len() - 1) as i32, &mut acl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    with_wide_stack(tr("Màu chủ đề", "Accent color"), |p, len| {
+                        DrawTextW(hdc, p, len, &mut acl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    });
 
                     let cbtn = shift_rect(state.accent_custom_btn, sy);
                     let is_custom = state.settings.custom_accent.is_some();
                     let hovered = state.hover == OptHover::AccentCustom;
                     SelectObject(hdc, theme.font_small);
                     SetTextColor(hdc, if is_custom || hovered { c.text_primary } else { c.text_secondary });
-                    let mut tr = RECT { left: cbtn.x + scale_px(21, dpi), top: cbtn.y, right: cbtn.right() - scale_px(6, dpi), bottom: cbtn.bottom() };
-                    let tw = to_wide_null("Tùy chỉnh");
-                    DrawTextW(hdc, tw.as_ptr(), (tw.len() - 1) as i32, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    let mut trc = RECT { left: cbtn.x + scale_px(21, dpi), top: cbtn.y, right: cbtn.right() - scale_px(6, dpi), bottom: cbtn.bottom() };
+                    with_wide_stack(tr("Tùy chỉnh", "Custom"), |p, len| {
+                        DrawTextW(hdc, p, len, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    });
 
                     SelectObject(hdc, theme.font_ui);
                     SetTextColor(hdc, c.text_primary);
                     let mut tml = RECT { left: cx + card_pad, top: y_of(284), right: state.theme_mode_rects[0].x - scale_px(10, dpi), bottom: y_of(326) };
-                    let tmw = to_wide_null("Chế độ màu");
-                    DrawTextW(hdc, tmw.as_ptr(), (tmw.len() - 1) as i32, &mut tml, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    with_wide_stack(tr("Chế độ màu", "Color mode"), |p, len| {
+                        DrawTextW(hdc, p, len, &mut tml, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    });
 
-                    let mode_labels = ["Tối", "Sáng", "Tự động"];
+                    let mode_labels = [tr("Tối", "Dark"), tr("Sáng", "Light"), tr("Tự động", "Auto")];
                     for (i, &lbl) in mode_labels.iter().enumerate() {
                         let active = state.settings.theme_mode as usize == i;
                         let r = shift_rect(state.theme_mode_rects[i], sy);
                         SelectObject(hdc, if active { theme.font_ui_semibold } else { theme.font_ui });
                         SetTextColor(hdc, if active { contrast_on_color(c.mono_accent) } else { c.text_primary });
                         let mut wr = to_win_rect(r);
-                        let w = to_wide_null(lbl);
-                        DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        with_wide_stack(lbl, |p, len| {
+                            DrawTextW(hdc, p, len, &mut wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        });
                     }
                 }
 
                 if y_of(336) <= view_h && y_of(694) >= 0 {
-                    draw_section_label(hdc, cx + scale_px(2, dpi), y_of(336), cx + cw_inner, "Hiển thị thanh tìm kiếm", dpi, theme, &c);
+                    draw_section_label(hdc, cx + scale_px(2, dpi), y_of(336), cx + cw_inner, tr("Hiển thị thanh tìm kiếm", "Search Bar Display"), dpi, theme, &c);
                     let ui_rows: [(&str, &str); 8] = [
-                        ("Hiệu ứng kính mờ (Acrylic)", "Làm mờ nền phía sau thanh tìm kiếm"),
-                        ("Màu viền thanh tìm kiếm", "Viền sáng theo màu chủ đề đã chọn"),
-                        ("Hiện thanh lọc loại tệp", "Hiển thị các tab Ảnh, Video, Tài liệu..."),
-                        ("Hiện thanh trạng thái", "Hiển thị số mục và ổ đĩa ở cạnh dưới"),
-                        ("Hiện nút cài đặt", "Biểu tượng bánh răng ở góc phải (tắt: mở bằng /cài đặt)"),
-                        ("Hiện mục đã ghim khi mở", "Tự động xổ danh sách đã ghim khi bật RSearch"),
-                        ("Hiện mục truy cập gần đây", "Hiển thị các mục vừa mở trong danh sách ghim & phím ↓"),
-                        ("Hiện khung xem trước (Alt+P)", "Hiển thị ảnh, nội dung văn bản & thư mục bên phải"),
+                        (tr("Hiệu ứng kính mờ (Acrylic)", "Acrylic blur backdrop"), tr("Làm mờ nền phía sau thanh tìm kiếm", "Blur the desktop behind the search bar")),
+                        (tr("Màu viền thanh tìm kiếm", "Accent window border"), tr("Viền sáng theo màu chủ đề đã chọn", "Highlight border with the selected accent color")),
+                        (tr("Hiện thanh lọc loại tệp", "Show category filter tabs"), tr("Hiển thị các tab Ảnh, Video, Tài liệu...", "Show Images, Videos, Documents filter tabs")),
+                        (tr("Hiện thanh trạng thái", "Show status bar"), tr("Hiển thị số mục và ổ đĩa ở cạnh dưới", "Show item count and drives along the bottom")),
+                        (tr("Hiện nút cài đặt", "Show settings button"), tr("Biểu tượng bánh răng ở góc phải (tắt: mở bằng /cài đặt)", "Gear button on right (off: open via /settings)")),
+                        (tr("Hiện mục đã ghim khi mở", "Show pinned items on open"), tr("Tự động xổ danh sách đã ghim khi bật RSearch", "Auto-expand pinned favorites when opening RSearch")),
+                        (tr("Hiện mục truy cập gần đây", "Show recent items"), tr("Hiển thị các mục vừa mở trong danh sách ghim & phím ↓", "Show recently opened items in pinned list & ↓ key")),
+                        (tr("Hiện khung xem trước (Alt+P)", "Show preview pane (Alt+P)"), tr("Hiển thị ảnh, nội dung văn bản & thư mục bên phải", "Preview images, text/code & folders on the right")),
                     ];
                     for (i, &(label, sub)) in ui_rows.iter().enumerate() {
                         let r = shift_rect(state.ui_toggle_rects[i], sy);
@@ -2367,31 +2470,47 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                 }
             }
             2 => {
-                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(18), cx + cw_inner, "Đuôi mở rộng cho bộ lọc nhanh (ngăn cách ;)", dpi, theme, &c);
+                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(18), cx + cw_inner, tr("Đuôi mở rộng cho bộ lọc nhanh (ngăn cách ;)", "Quick filter file extensions (separated by ;)"), dpi, theme, &c);
                 let ext_lbl_w = scale_px(90, dpi);
                 let ext_inp_x = cx + card_pad + ext_lbl_w;
-                let ext_labels = ["Tài liệu", "Hình ảnh", "Video", "Âm thanh", "File nén", "Ứng dụng"];
+                let ext_labels = [
+                    tr("Tài liệu", "Documents"),
+                    tr("Hình ảnh", "Images"),
+                    tr("Video", "Videos"),
+                    tr("Âm thanh", "Audio"),
+                    tr("File nén", "Archives"),
+                    tr("Ứng dụng", "Apps"),
+                ];
                 SelectObject(hdc, theme.font_ui);
                 SetTextColor(hdc, c.text_primary);
                 for (i, label) in ext_labels.iter().enumerate() {
                     let ey = y_of(58 + (i as i32) * 63);
                     if ey + scale_px(40, dpi) >= 0 && ey <= view_h {
                         let mut lrc = RECT { left: cx + card_pad, top: ey, right: ext_inp_x - scale_px(8, dpi), bottom: ey + scale_px(40, dpi) };
-                        let lw = to_wide_null(label);
-                        DrawTextW(hdc, lw.as_ptr(), (lw.len() - 1) as i32, &mut lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        with_wide_stack(label, |p, len| {
+                            DrawTextW(hdc, p, len, &mut lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        });
                     }
                 }
 
-                let bm_hdr = format!("Bộ lọc đã lưu (Bookmarks: {}/{})", state.settings.bookmarks.len(), crate::settings::MAX_BOOKMARKS);
+                let bm_hdr = if is_en() {
+                    format!("Saved Filters (Bookmarks: {}/{})", state.settings.bookmarks.len(), crate::settings::MAX_BOOKMARKS)
+                } else {
+                    format!("Bộ lọc đã lưu (Bookmarks: {}/{})", state.settings.bookmarks.len(), crate::settings::MAX_BOOKMARKS)
+                };
                 draw_section_label(hdc, cx + scale_px(2, dpi), y_of(460), state.btn_bm_add.x - scale_px(8, dpi), &bm_hdr, dpi, theme, &c);
-                draw_btn_label(hdc, shift_rect(state.btn_bm_add, sy), "+ Thêm", false, state.hover == OptHover::BookmarkAdd, c.mono_accent, theme, &c);
+                draw_btn_label(hdc, shift_rect(state.btn_bm_add, sy), tr("+ Thêm", "+ Add"), false, state.hover == OptHover::BookmarkAdd, c.mono_accent, theme, &c);
                 let bm_card = BoxRect::new(cx, y_of(486), cw_inner, scale_px(126, dpi));
                 if state.settings.bookmarks.is_empty() {
                     SelectObject(hdc, theme.font_small);
                     SetTextColor(hdc, c.text_muted);
                     let mut erc = to_win_rect(bm_card);
-                    let ew = to_wide_null("Chưa có bộ lọc lưu sẵn — bấm + Thêm (VD: PDF lớn | ext:pdf size:>5mb)");
-                    DrawTextW(hdc, ew.as_ptr(), (ew.len() - 1) as i32, &mut erc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    with_wide_stack(
+                        tr("Chưa có bộ lọc lưu sẵn — bấm + Thêm (VD: PDF lớn | ext:pdf size:>5mb)", "No saved filters yet — click + Add (e.g. Large PDF | ext:pdf size:>5mb)"),
+                        |p, len| {
+                            DrawTextW(hdc, p, len, &mut erc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        },
+                    );
                 } else {
                     for (i, (lbl, q)) in state.settings.bookmarks.iter().take(3).enumerate() {
                         let ry = y_of(492 + (i as i32) * 36);
@@ -2404,57 +2523,65 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                         SelectObject(hdc, theme.font_ui_semibold);
                         SetTextColor(hdc, c.text_primary);
                         let mut lrc = RECT { left: cx + card_pad, top: ry, right: cx + scale_px(180, dpi), bottom: ry + scale_px(36, dpi) };
-                        let lw = to_wide_null(&format!("★ {lbl}"));
-                        DrawTextW(hdc, lw.as_ptr(), (lw.len() - 1) as i32, &mut lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        with_wide_stack(&format!("★ {lbl}"), |p, len| {
+                            DrawTextW(hdc, p, len, &mut lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        });
 
                         SelectObject(hdc, theme.font_small);
                         SetTextColor(hdc, c.text_muted);
                         let mut qrc = RECT { left: cx + scale_px(186, dpi), top: ry, right: state.bm_del_rects[i].x - scale_px(10, dpi), bottom: ry + scale_px(36, dpi) };
-                        let qw = to_wide_null(q);
-                        DrawTextW(hdc, qw.as_ptr(), (qw.len() - 1) as i32, &mut qrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        with_wide_stack(q, |p, len| {
+                            DrawTextW(hdc, p, len, &mut qrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        });
 
-                        draw_btn_label(hdc, shift_rect(state.bm_del_rects[i], sy), "Xóa", false, state.hover == OptHover::BookmarkDel(i), c.mono_accent, theme, &c);
+                        draw_btn_label(hdc, shift_rect(state.bm_del_rects[i], sy), tr("Xóa", "Delete"), false, state.hover == OptHover::BookmarkDel(i), c.mono_accent, theme, &c);
                     }
                 }
             }
             3 => {
-                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(18), cx + cw_inner, "Dịch vụ NTFS nền", dpi, theme, &c);
+                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(18), cx + cw_inner, tr("Dịch vụ NTFS nền", "Background NTFS Service"), dpi, theme, &c);
                 let (status_txt, primary_lbl) = match state.svc_status {
-                    ServiceStatusKind::Running => ("Đang chạy (Running)", "Dừng Service"),
-                    ServiceStatusKind::Stopped => ("Đã dừng (Stopped)", "Khởi động"),
-                    ServiceStatusKind::NotInstalled => ("Chưa cài đặt", "Cài & Bật"),
+                    ServiceStatusKind::Running => (tr("Đang chạy (Running)", "Running"), tr("Dừng Service", "Stop Service")),
+                    ServiceStatusKind::Stopped => (tr("Đã dừng (Stopped)", "Stopped"), tr("Khởi động", "Start")),
+                    ServiceStatusKind::NotInstalled => (tr("Chưa cài đặt", "Not Installed"), tr("Cài & Bật", "Install & Start")),
                 };
                 SelectObject(hdc, theme.font_heading);
                 SetTextColor(hdc, c.text_primary);
                 let mut st_rc = RECT { left: cx + card_pad + scale_px(18, dpi), top: y_of(62), right: cx + cw_inner - card_pad, bottom: y_of(90) };
-                let st_w = to_wide_null(status_txt);
-                DrawTextW(hdc, st_w.as_ptr(), (st_w.len() - 1) as i32, &mut st_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                with_wide_stack(status_txt, |p, len| {
+                    DrawTextW(hdc, p, len, &mut st_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                });
 
                 SelectObject(hdc, theme.font_small);
                 SetTextColor(hdc, c.text_muted);
                 let mut d_rc = RECT { left: cx + card_pad, top: y_of(100), right: cx + cw_inner - card_pad, bottom: y_of(124) };
-                let d_w = to_wide_null("Quét MFT / USN nền không cần UAC, hỗ trợ gõ tiếng Việt MKey mượt.");
-                DrawTextW(hdc, d_w.as_ptr(), (d_w.len() - 1) as i32, &mut d_rc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+                with_wide_stack(
+                    tr("Quét MFT / USN nền không cần UAC, hỗ trợ gõ tiếng Việt MKey mượt.", "Scans MFT / USN Journal in the background without UAC prompts."),
+                    |p, len| {
+                        DrawTextW(hdc, p, len, &mut d_rc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+                    },
+                );
 
                 draw_btn_label(hdc, shift_rect(state.svc_primary_btn, sy), primary_lbl, true, state.hover == OptHover::SvcPrimary, c.mono_accent, theme, &c);
                 if state.svc_status != ServiceStatusKind::NotInstalled {
-                    draw_btn_label(hdc, shift_rect(state.svc_uninstall_btn, sy), "Gỡ bỏ", false, state.hover == OptHover::SvcUninstall, c.mono_accent, theme, &c);
+                    draw_btn_label(hdc, shift_rect(state.svc_uninstall_btn, sy), tr("Gỡ bỏ", "Uninstall"), false, state.hover == OptHover::SvcUninstall, c.mono_accent, theme, &c);
                 }
-                draw_btn_label(hdc, shift_rect(state.svc_refresh_btn, sy), "Làm mới", false, state.hover == OptHover::SvcRefresh, c.mono_accent, theme, &c);
+                draw_btn_label(hdc, shift_rect(state.svc_refresh_btn, sy), tr("Làm mới", "Refresh"), false, state.hover == OptHover::SvcRefresh, c.mono_accent, theme, &c);
 
-                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(212), cx + cw_inner, "Dữ liệu & Sao lưu", dpi, theme, &c);
+                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(212), cx + cw_inner, tr("Dữ liệu & Sao lưu", "Data & Backup"), dpi, theme, &c);
                 SelectObject(hdc, theme.font_small);
                 SetTextColor(hdc, c.text_secondary);
                 let mut dl_rc = RECT { left: cx + card_pad, top: y_of(242), right: cx + cw_inner - card_pad, bottom: y_of(264) };
-                let dl_txt = state.data_notice.unwrap_or("Xuất / nhập cài đặt, mục ghim, bookmark hoặc xóa lịch sử");
-                let dlw = to_wide_null(dl_txt);
-                DrawTextW(hdc, dlw.as_ptr(), (dlw.len() - 1) as i32, &mut dl_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                draw_btn_label(hdc, shift_rect(state.btn_export, sy), "Xuất cấu hình", false, state.hover == OptHover::ExportBtn, c.mono_accent, theme, &c);
-                draw_btn_label(hdc, shift_rect(state.btn_import, sy), "Nhập cấu hình", false, state.hover == OptHover::ImportBtn, c.mono_accent, theme, &c);
-                draw_btn_label(hdc, shift_rect(state.btn_clear_history, sy), "Xóa lịch sử", false, state.hover == OptHover::ClearHistoryBtn, c.mono_accent, theme, &c);
+                let dl_txt = state.data_notice.unwrap_or(tr("Xuất / nhập cài đặt, mục ghim, bookmark hoặc xóa lịch sử", "Export / import settings, pins, bookmarks or clear history"));
+                with_wide_stack(dl_txt, |p, len| {
+                    DrawTextW(hdc, p, len, &mut dl_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                });
+                draw_btn_label(hdc, shift_rect(state.btn_export, sy), tr("Xuất cấu hình", "Export Config"), false, state.hover == OptHover::ExportBtn, c.mono_accent, theme, &c);
+                draw_btn_label(hdc, shift_rect(state.btn_import, sy), tr("Nhập cấu hình", "Import Config"), false, state.hover == OptHover::ImportBtn, c.mono_accent, theme, &c);
+                draw_btn_label(hdc, shift_rect(state.btn_clear_history, sy), tr("Xóa lịch sử", "Clear History"), false, state.hover == OptHover::ClearHistoryBtn, c.mono_accent, theme, &c);
             }
             _ => {
-                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(18), cx + cw_inner, "Thông tin & Cập nhật", dpi, theme, &c);
+                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(18), cx + cw_inner, tr("Thông tin & Cập nhật", "About & Updates"), dpi, theme, &c);
                 SelectObject(hdc, theme.font_heading);
                 SetTextColor(hdc, c.text_primary);
                 let mut title_rc = RECT { left: cx + card_pad, top: y_of(54), right: cx + cw_inner - card_pad, bottom: y_of(80) };
@@ -2464,13 +2591,13 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
 
                 SelectObject(hdc, theme.font_ui);
                 SetTextColor(hdc, c.text_muted);
-                with_wide_stack("Tác giả: Mohoiroi", |p, len| {
+                with_wide_stack(tr("Tác giả: Mohoiroi", "Author: Mohoiroi"), |p, len| {
                     DrawTextW(hdc, p, len, &mut title_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 });
 
                 SelectObject(hdc, theme.font_small);
                 let mut sub_rc = RECT { left: cx + card_pad, top: y_of(82), right: cx + cw_inner - card_pad, bottom: y_of(106) };
-                with_wide_stack("Tìm kiếm tệp NTFS siêu tốc · Nhẹ RAM · Tối giản cho Windows 11", |p, len| {
+                with_wide_stack(tr("Tìm kiếm tệp NTFS siêu tốc · Nhẹ RAM · Tối giản cho Windows 11", "Ultra-fast NTFS file search · Low RAM · Minimalist for Windows 11"), |p, len| {
                     DrawTextW(hdc, p, len, &mut sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 });
 
@@ -2482,8 +2609,8 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                 draw_toggle_label(
                     hdc,
                     shift_rect(state.auto_upd_row, sy),
-                    "Tự động kiểm tra cập nhật",
-                    "Kiểm tra ngầm bản mới trên GitHub sau khi mở app (0% idle CPU)",
+                    tr("Tự động kiểm tra cập nhật", "Auto-check for updates"),
+                    tr("Kiểm tra ngầm bản mới trên GitHub sau khi mở app (0% idle CPU)", "Silently check GitHub Releases after startup (0% idle CPU)"),
                     true,
                     div_p,
                     dpi,
@@ -2510,11 +2637,11 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                     DrawTextW(hdc, p, len, &mut ust_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 });
                 let upd_btn_lbl = if state.update_busy {
-                    "Đang xử lý..."
+                    tr("Đang xử lý...", "Working...")
                 } else if state.available_update.is_some() {
-                    "Cập nhật ngay"
+                    tr("Cập nhật ngay", "Update Now")
                 } else {
-                    "Kiểm tra cập nhật"
+                    tr("Kiểm tra cập nhật", "Check Updates")
                 };
                 draw_btn_label(
                     hdc,
@@ -2527,15 +2654,15 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                     &c,
                 );
 
-                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(214), cx + cw_inner, "Mẹo sử dụng & Phím tắt", dpi, theme, &c);
+                draw_section_label(hdc, cx + scale_px(2, dpi), y_of(214), cx + cw_inner, tr("Mẹo sử dụng & Phím tắt", "Tips & Shortcuts"), dpi, theme, &c);
                 let tips = [
-                    ("Phím ↓ hoặc ấn 🔍", "Mở mục đã ghim & mở gần đây"),
-                    ("Alt + ↑ / ↓", "Đổi thứ tự ghim · Duyệt lịch sử"),
-                    ("Đổi đơn vị / màu", "VD: 150mb to gb, 30 c sang f, #60CDFF"),
-                    ("Tính nhanh", "VD: (1250 + 350) * 1.1"),
-                    ("Gõ /", "Lệnh nhanh, lọc tệp & /cài đặt"),
-                    ("Chuột phải", "Ghim, xóa gần đây, mở thư mục..."),
-                    ("Ctrl + P  /  Ctrl + Q", "Mở Cài đặt  ·  Thoát hoàn toàn"),
+                    (tr("Phím ↓ hoặc ấn 🔍", "↓ key or click 🔍"), tr("Mở mục đã ghim & mở gần đây", "Show pinned & recent items")),
+                    ("Alt + ↑ / ↓", tr("Đổi thứ tự ghim · Duyệt lịch sử", "Reorder pins · Browse history")),
+                    (tr("Đổi đơn vị / màu", "Units / Color"), tr("VD: 150mb to gb, 30 c sang f, #60CDFF", "e.g. 150mb to gb, 30 c to f, #60CDFF")),
+                    (tr("Tính nhanh", "Calculator"), tr("VD: (1250 + 350) * 1.1", "e.g. (1250 + 350) * 1.1")),
+                    (tr("Gõ /", "Type /"), tr("Lệnh nhanh, lọc tệp & /cài đặt", "Quick commands, filters & /settings")),
+                    (tr("Chuột phải", "Right-click"), tr("Ghim, xóa gần đây, mở thư mục...", "Pin, remove recent, open folder...")),
+                    ("Ctrl + P  /  Ctrl + Q", tr("Mở Cài đặt  ·  Thoát hoàn toàn", "Open Settings  ·  Quit app")),
                 ];
                 let tr_h = scale_px(42, dpi);
                 for (i, &(k, v)) in tips.iter().enumerate() {
@@ -2552,14 +2679,16 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                     SelectObject(hdc, theme.font_ui_semibold);
                     SetTextColor(hdc, c.text_primary);
                     let mut kr = RECT { left: cx + card_pad, top: ry, right: cx + scale_px(185, dpi), bottom: ry + tr_h };
-                    let kw = to_wide_null(k);
-                    DrawTextW(hdc, kw.as_ptr(), (kw.len() - 1) as i32, &mut kr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    with_wide_stack(k, |p, len| {
+                        DrawTextW(hdc, p, len, &mut kr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    });
 
                     SelectObject(hdc, theme.font_ui);
                     SetTextColor(hdc, c.text_muted);
                     let mut vr = RECT { left: cx + scale_px(190, dpi), top: ry, right: cx + cw_inner - card_pad, bottom: ry + tr_h };
-                    let vw = to_wide_null(v);
-                    DrawTextW(hdc, vw.as_ptr(), (vw.len() - 1) as i32, &mut vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    with_wide_stack(v, |p, len| {
+                        DrawTextW(hdc, p, len, &mut vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    });
                 }
             }
         }
@@ -2601,25 +2730,33 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
         }
 
         // ── PASS 5: Sidebar + Footer text (pure GDI) ─────────────────────────────────────────────
-        let nav_labels = ["Chung", "Giao diện", "Định dạng", "Dịch vụ", "Thông tin"];
+        let nav_labels = [
+            tr("Chung", "General"),
+            tr("Giao diện", "Appearance"),
+            tr("Định dạng", "Formats"),
+            tr("Dịch vụ", "Service"),
+            tr("Thông tin", "About"),
+        ];
         for (i, &rc) in state.nav_rects.iter().enumerate() {
             let active = state.active_tab == i;
             let hovered = state.hover == OptHover::Nav(i);
             SelectObject(hdc, if active { theme.font_ui_semibold } else { theme.font_ui });
             SetTextColor(hdc, if active || hovered { c.text_primary } else { c.text_muted });
             let mut trc = RECT { left: rc.x + scale_px(15, dpi), top: rc.y, right: rc.right() - scale_px(8, dpi), bottom: rc.bottom() };
-            let lw = to_wide_null(nav_labels[i]);
-            DrawTextW(hdc, lw.as_ptr(), (lw.len() - 1) as i32, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            with_wide_stack(nav_labels[i], |p, len| {
+                DrawTextW(hdc, p, len, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            });
         }
 
         SelectObject(hdc, theme.font_small);
         SetTextColor(hdc, c.text_muted);
         let mut v_rc = RECT { left: scale_px(16, dpi), top: ch - state.footer_h - scale_px(28, dpi), right: state.sidebar_w - scale_px(10, dpi), bottom: ch - state.footer_h - scale_px(10, dpi) };
-        let v_w = to_wide_null("v0.1 · Mohoiroi");
-        DrawTextW(hdc, v_w.as_ptr(), (v_w.len() - 1) as i32, &mut v_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        with_wide_stack("v0.1 · Mohoiroi", |p, len| {
+            DrawTextW(hdc, p, len, &mut v_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        });
 
-        draw_btn_label(hdc, state.btn_reset, "Mặc định", false, state.hover == OptHover::Reset, c.mono_accent, theme, &c);
-        draw_btn_label(hdc, state.btn_close, "Đóng", true, state.hover == OptHover::Close, c.mono_accent, theme, &c);
+        draw_btn_label(hdc, state.btn_reset, tr("Mặc định", "Defaults"), false, state.hover == OptHover::Reset, c.mono_accent, theme, &c);
+        draw_btn_label(hdc, state.btn_close, tr("Đóng", "Close"), true, state.hover == OptHover::Close, c.mono_accent, theme, &c);
 
         SelectObject(hdc, old_f);
         if use_buf {
@@ -2935,9 +3072,9 @@ unsafe extern "system" fn options_wnd_proc(
                     state.sync_edits_into_settings();
                     if let Some(path) = pick_ini_file(hwnd, true) {
                         if fs::write(&path, state.settings.to_ini()).is_ok() {
-                            state.data_notice = Some("Đã xuất tệp cấu hình thành công!");
+                            state.data_notice = Some(tr("Đã xuất tệp cấu hình thành công!", "Settings exported successfully!"));
                         } else {
-                            state.data_notice = Some("Không thể ghi tệp cấu hình");
+                            state.data_notice = Some(tr("Không thể ghi tệp cấu hình", "Could not write config file"));
                         }
                         // SAFETY: Repainting dialog with export status notice.
                         unsafe {
@@ -2949,6 +3086,12 @@ unsafe extern "system" fn options_wnd_proc(
                     if let Some(path) = pick_ini_file(hwnd, false) {
                         if let Ok(content) = fs::read_to_string(&path) {
                             state.settings = AppSettings::from_ini(&content);
+                            set_lang(Lang::from_u8(state.settings.language));
+                            let title_w = to_wide_null(tr("Cài đặt RSearch", "RSearch Settings"));
+                            // SAFETY: Syncing dialog title with imported language.
+                            unsafe {
+                                SetWindowTextW(hwnd, title_w.as_ptr());
+                            }
                             state.suppress_edit_live = true;
                             let excl_w = to_wide_null(&state.settings.excludes);
                             let exts = [
@@ -2970,9 +3113,9 @@ unsafe extern "system" fn options_wnd_proc(
                             state.suppress_edit_live = false;
                             state.apply_live(hwnd, false, true);
                             state.start_dlg_anim(hwnd);
-                            state.data_notice = Some("Đã nhập và áp dụng cấu hình!");
+                            state.data_notice = Some(tr("Đã nhập và áp dụng cấu hình!", "Config imported and applied!"));
                         } else {
-                            state.data_notice = Some("Không thể đọc tệp cấu hình");
+                            state.data_notice = Some(tr("Không thể đọc tệp cấu hình", "Could not read config file"));
                         }
                         // SAFETY: Repainting dialog with imported settings.
                         unsafe {
@@ -2983,7 +3126,7 @@ unsafe extern "system" fn options_wnd_proc(
                 OptHover::ClearHistoryBtn => {
                     state.settings.history.clear();
                     state.apply_live(hwnd, true, true);
-                    state.data_notice = Some("Đã xóa lịch sử tìm kiếm & truy cập gần đây!");
+                    state.data_notice = Some(tr("Đã xóa lịch sử tìm kiếm & truy cập gần đây!", "Search & recent history cleared!"));
                     // SAFETY: Repainting dialog with confirmation notice.
                     unsafe {
                         InvalidateRect(hwnd, ptr::null(), 0);
@@ -3008,6 +3151,39 @@ unsafe extern "system" fn options_wnd_proc(
                     state.apply_live(hwnd, false, true);
                     state.start_dlg_anim(hwnd);
                     // SAFETY: Repainting dialog and child edit controls with new Light/Dark theme.
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                OptHover::Lang(code) => {
+                    state.settings.language = code.min(1);
+                    set_lang(Lang::from_u8(state.settings.language));
+                    if !state.update_busy {
+                        state.update_status = match state.available_update.as_ref() {
+                            Some(info) => {
+                                if is_en() {
+                                    format!("New version available: {} (GitHub)", info.tag_name)
+                                } else {
+                                    format!("Có phiên bản mới: {} (GitHub)", info.tag_name)
+                                }
+                            }
+                            None => {
+                                if is_en() {
+                                    format!("Current version: v{CURRENT_VERSION}")
+                                } else {
+                                    format!("Phiên bản hiện tại: v{CURRENT_VERSION}")
+                                }
+                            }
+                        };
+                    }
+                    let title_w = to_wide_null(tr("Cài đặt RSearch", "RSearch Settings"));
+                    // SAFETY: Updating Settings dialog window title to the selected language.
+                    unsafe {
+                        SetWindowTextW(hwnd, title_w.as_ptr());
+                    }
+                    state.apply_live(hwnd, false, true);
+                    state.start_dlg_anim(hwnd);
+                    // SAFETY: Repainting dialog in the newly selected language.
                     unsafe {
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
@@ -3125,7 +3301,7 @@ unsafe extern "system" fn options_wnd_proc(
                     }
                 }
                 OptHover::ExcludesBrowseBtn => {
-                    if let Some(folder) = pick_folder(hwnd, "Chọn thư mục muốn bỏ qua khi tìm kiếm") {
+                    if let Some(folder) = pick_folder(hwnd, tr("Chọn thư mục muốn bỏ qua khi tìm kiếm", "Select a folder to exclude from search")) {
                         state.sync_edits_into_settings();
                         let cur = state.settings.excludes.trim();
                         let already = cur
@@ -3180,7 +3356,11 @@ unsafe extern "system" fn options_wnd_proc(
                         if let Some(info) = state.available_update.clone() {
                             if let Some(exe_url) = info.exe_url {
                                 state.update_busy = true;
-                                state.update_status = format!("Đang tải {}...", info.tag_name);
+                                state.update_status = if is_en() {
+                                    format!("Downloading {}...", info.tag_name)
+                                } else {
+                                    format!("Đang tải {}...", info.tag_name)
+                                };
                                 let slot = Arc::clone(&state.pending_upd_apply);
                                 let hwnd_raw = hwnd as usize;
                                 let _ = thread::Builder::new()
@@ -3198,7 +3378,7 @@ unsafe extern "system" fn options_wnd_proc(
                             }
                         } else {
                             state.update_busy = true;
-                            state.update_status = "Đang kiểm tra bản mới trên GitHub...".to_owned();
+                            state.update_status = tr("Đang kiểm tra bản mới trên GitHub...", "Checking GitHub for updates...").to_owned();
                             let slot = Arc::clone(&state.pending_upd_check);
                             let hwnd_raw = hwnd as usize;
                             let _ = thread::Builder::new()
@@ -3220,6 +3400,11 @@ unsafe extern "system" fn options_wnd_proc(
                 }
                 OptHover::Reset => {
                     state.reset_defaults();
+                    let title_w = to_wide_null(tr("Cài đặt RSearch", "RSearch Settings"));
+                    // SAFETY: Syncing dialog title after restoring default language.
+                    unsafe {
+                        SetWindowTextW(hwnd, title_w.as_ptr());
+                    }
                     state.start_dlg_anim(hwnd);
                     state.apply_live(hwnd, false, true);
                     // SAFETY: Repainting dialog after restoring defaults.
@@ -3278,10 +3463,18 @@ unsafe extern "system" fn options_wnd_proc(
                 match res {
                     UpdateCheckResult::UpToDate => {
                         state.available_update = None;
-                        state.update_status = format!("Bạn đang dùng bản mới nhất (v{CURRENT_VERSION})");
+                        state.update_status = if is_en() {
+                            format!("You're up to date (v{CURRENT_VERSION})")
+                        } else {
+                            format!("Bạn đang dùng bản mới nhất (v{CURRENT_VERSION})")
+                        };
                     }
                     UpdateCheckResult::Available(info) => {
-                        state.update_status = format!("Có bản mới {} — bấm Cập nhật ngay!", info.tag_name);
+                        state.update_status = if is_en() {
+                            format!("Update {} available — click Update Now!", info.tag_name)
+                        } else {
+                            format!("Có bản mới {} — bấm Cập nhật ngay!", info.tag_name)
+                        };
                         state.available_update = Some(info);
                     }
                     UpdateCheckResult::Error(e) => {
@@ -3528,7 +3721,7 @@ fn show_color_picker_dialog(
     let dlg_w = scale_px(312, dpi);
     let dlg_h = scale_px(372, dpi);
     let (x, y) = center_over_owner(owner, dlg_w, dlg_h);
-    let title = to_wide_null("Chọn màu chủ đề");
+    let title = to_wide_null(tr("Chọn màu chủ đề", "Choose Accent Color"));
 
     // SAFETY: Creating dark modal color picker window.
     let hwnd = unsafe {
@@ -3806,8 +3999,8 @@ unsafe extern "system" fn color_picker_wnd_proc(
 
                 SetBkMode(hdc, TRANSPARENT as i32);
                 let dark_c = DlgColors::for_mode(false);
-                draw_footer_btn(hdc, state.btn_cancel, "Hủy", false, state.hover == PickerHover::Cancel, MONO_WHITE, state.dpi, state.theme, &dark_c);
-                draw_footer_btn(hdc, state.btn_apply, "Áp dụng", true, state.hover == PickerHover::Apply, MONO_WHITE, state.dpi, state.theme, &dark_c);
+                draw_footer_btn(hdc, state.btn_cancel, tr("Hủy", "Cancel"), false, state.hover == PickerHover::Cancel, MONO_WHITE, state.dpi, state.theme, &dark_c);
+                draw_footer_btn(hdc, state.btn_apply, tr("Áp dụng", "Apply"), true, state.hover == PickerHover::Apply, MONO_WHITE, state.dpi, state.theme, &dark_c);
 
                 if use_buf {
                     BitBlt(screen_hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
@@ -3996,7 +4189,7 @@ fn show_one_click_dialog(
     let dlg_w = scale_px(360, dpi);
     let dlg_h = scale_px(336, dpi);
     let (x, y) = center_over_owner(owner, dlg_w, dlg_h);
-    let title = to_wide_null("Tùy chỉnh Mở một chạm");
+    let title = to_wide_null(tr("Tùy chỉnh Mở một chạm", "Configure Single-Click Open"));
 
     // SAFETY: Creating dark modal one-click customization window.
     let hwnd = unsafe {
@@ -4161,11 +4354,11 @@ unsafe extern "system" fn one_click_wnd_proc(
                 SetBkMode(hdc, TRANSPARENT as i32);
 
                 let rows: [(&str, &str, u8); 5] = [
-                    ("Ứng dụng", "App Windows, Start Menu, tệp chạy (.exe/.lnk)", ONE_CLICK_APP),
-                    ("Tệp tin", "Tài liệu, hình ảnh, video, file nén...", ONE_CLICK_FILE),
-                    ("Thư mục", "Mở nhanh thư mục trong Explorer", ONE_CLICK_FOLDER),
-                    ("Cài đặt Windows", "Mở các mục thiết lập hệ thống", ONE_CLICK_SETTING),
-                    ("Web & Máy tính", "Tìm kiếm web, mở URL, copy kết quả tính", ONE_CLICK_WEB_CALC),
+                    (tr("Ứng dụng", "Apps"), tr("App Windows, Start Menu, tệp chạy (.exe/.lnk)", "Windows apps, Start Menu, executables (.exe/.lnk)"), ONE_CLICK_APP),
+                    (tr("Tệp tin", "Files"), tr("Tài liệu, hình ảnh, video, file nén...", "Documents, images, videos, archives..."), ONE_CLICK_FILE),
+                    (tr("Thư mục", "Folders"), tr("Mở nhanh thư mục trong Explorer", "Open folders directly in Explorer"), ONE_CLICK_FOLDER),
+                    (tr("Cài đặt Windows", "Windows Settings"), tr("Mở các mục thiết lập hệ thống", "Open Windows system settings"), ONE_CLICK_SETTING),
+                    (tr("Web & Máy tính", "Web & Calculator"), tr("Tìm kiếm web, mở URL, copy kết quả tính", "Web search, open URLs, copy math results"), ONE_CLICK_WEB_CALC),
                 ];
                 for (i, &(lbl, sub, bit)) in rows.iter().enumerate() {
                     draw_toggle_row(
@@ -4183,7 +4376,7 @@ unsafe extern "system" fn one_click_wnd_proc(
                     );
                 }
 
-                draw_footer_btn(hdc, state.btn_ok, "Xong", true, state.hover_ok, MONO_WHITE, state.dpi, state.theme, &dark_c);
+                draw_footer_btn(hdc, state.btn_ok, tr("Xong", "Done"), true, state.hover_ok, MONO_WHITE, state.dpi, state.theme, &dark_c);
                 DeleteObject(div_p);
 
                 if use_buf {
@@ -4289,7 +4482,7 @@ pub fn show_rename_dialog(
     let dlg_h = scale_px(155, dpi);
     let (x, y) = center_over_owner(owner, dlg_w, dlg_h);
 
-    let title = to_wide_null("Đổi tên");
+    let title = to_wide_null(tr("Đổi tên", "Rename"));
     // SAFETY: Creating modal rename popup window.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -4351,8 +4544,8 @@ pub fn show_rename_dialog(
     let btn_y = scale_px(64, dpi);
     let btn_h = scale_px(30, dpi);
     let btn_w = scale_px(88, dpi);
-    let ok_w = to_wide_null("Đổi tên");
-    let cancel_w = to_wide_null("Hủy");
+    let ok_w = to_wide_null(tr("Đổi tên", "Rename"));
+    let cancel_w = to_wide_null(tr("Hủy", "Cancel"));
 
     // SAFETY: Creating OK and Cancel buttons.
     let h_ok = unsafe {

@@ -2,6 +2,7 @@
 
 mod dialogs;
 mod drag;
+mod i18n;
 mod icons;
 mod launcher;
 mod layout;
@@ -84,6 +85,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::dialogs::{show_options_dialog, show_rename_dialog};
+use crate::i18n::{is_en, set_lang, tr, Lang};
 use crate::icons::SystemIconCache;
 use crate::launcher::{
     search_launcher, search_slash_commands, AppCatalog, FrecencyStore, LauncherAction,
@@ -166,16 +168,22 @@ const IDM_TOOLS_OPTIONS: usize = 3405;
 const MAX_VIRTUAL_RESULTS: usize = 2_500;
 const MAX_LAZY_META_FILTER: usize = 12_000;
 
-const CATEGORIES: [(&str, FilterCategory); 8] = [
-    ("Tất cả", FilterCategory::All),
-    ("Thư mục", FilterCategory::Folder),
-    ("Tài liệu", FilterCategory::Document),
-    ("Hình ảnh", FilterCategory::Picture),
-    ("Video", FilterCategory::Video),
-    ("Âm thanh", FilterCategory::Audio),
-    ("File nén", FilterCategory::Compressed),
-    ("Ứng dụng", FilterCategory::Executable),
+const CATEGORIES: [(&str, &str, FilterCategory); 8] = [
+    ("Tất cả", "All", FilterCategory::All),
+    ("Thư mục", "Folders", FilterCategory::Folder),
+    ("Tài liệu", "Docs", FilterCategory::Document),
+    ("Hình ảnh", "Images", FilterCategory::Picture),
+    ("Video", "Videos", FilterCategory::Video),
+    ("Âm thanh", "Audio", FilterCategory::Audio),
+    ("File nén", "Archives", FilterCategory::Compressed),
+    ("Ứng dụng", "Apps", FilterCategory::Executable),
 ];
+
+#[inline]
+fn category_label(idx: usize) -> &'static str {
+    let (vi, en, _) = CATEGORIES[idx];
+    tr(vi, en)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HoverTarget {
@@ -932,7 +940,7 @@ impl AppState {
         }
         let idx = CATEGORIES
             .iter()
-            .position(|&(_, c)| c == self.options.category)?;
+            .position(|&(_, _, c)| c == self.options.category)?;
         let rc = self.layout.cat_tabs[idx];
         let inset = scale_px(6, self.dpi);
         Some(((rc.x + inset) as f32, (rc.w - inset * 2).max(12) as f32))
@@ -1821,7 +1829,7 @@ impl AppState {
             out.push(LauncherItem {
                 title: title.clone(),
                 subtitle: target.clone(),
-                kind_tag: "Đã ghim",
+                kind_tag: tr("Đã ghim", "Pinned"),
                 icon_hint,
                 action,
                 score: 260 - (i as i32),
@@ -2040,7 +2048,10 @@ impl AppState {
                     self.settings.hotkey_vk,
                 );
                 if !hotkey_ok && (self.settings.hotkey_mods, self.settings.hotkey_vk) != prev_hotkey {
-                    self.set_toast("Phím tắt đã bị ứng dụng khác chiếm — hãy chọn tổ hợp khác");
+                    self.set_toast(tr(
+                        "Phím tắt đã bị ứng dụng khác chiếm — hãy chọn tổ hợp khác",
+                        "Hotkey is already in use by another app — choose another combination",
+                    ));
                 }
             }
             _ => {}
@@ -2048,6 +2059,7 @@ impl AppState {
     }
 
     fn apply_settings_live(&mut self, next: &AppSettings, clear_history: bool, save_disk: bool) {
+        let prev_language = self.settings.language;
         let prev_autostart = self.settings.start_with_windows;
         let prev_explorer = self.settings.explorer_context_menu;
         let prev_acrylic = (
@@ -2163,7 +2175,17 @@ impl AppState {
             self.settings.show_preview,
         );
         let layout_changed = cur_layout != prev_layout;
+        let lang_changed = self.settings.language != prev_language;
+        if lang_changed {
+            set_lang(Lang::from_u8(self.settings.language));
+            let cue = shell::to_wide_null(tr("Tìm kiếm... (gõ /)", "Search... (type /)"));
+            // SAFETY: Updating search box placeholder text for the newly selected language.
+            unsafe {
+                SendMessageW(self.hwnd_edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
+            }
+        }
         let search_changed = clear_history
+            || lang_changed
             || excludes_changed
             || exts_changed
             || (self.settings.show_pinned_on_open, self.settings.show_recent_items) != prev_search_flags;
@@ -2244,9 +2266,9 @@ impl AppState {
         if items.is_empty() {
             self.pinned_drawer_open = false;
             self.set_toast(if self.settings.show_recent_items {
-                "Chưa có mục đã ghim hoặc mở gần đây"
+                tr("Chưa có mục đã ghim hoặc mở gần đây", "No pinned or recent items yet")
             } else {
-                "Chưa có mục đã ghim"
+                tr("Chưa có mục đã ghim", "No pinned items yet")
             });
         } else {
             self.launcher_items = items;
@@ -2779,10 +2801,10 @@ impl AppState {
                 );
             }
 
-            // Compact Drive Scope pill (`Tất cả ▾` / `C: ▾`)
+            // Compact Drive Scope pill (`Tất cả ▾` / `All ▾` / `C: ▾`)
             let drive_label = match self.options.drive_filter {
                 Some(d) => format!("{d}:"),
-                None => "Tất cả".to_owned(),
+                None => tr("Tất cả", "All").to_owned(),
             };
             draw_drive_selector(
                 mem_dc,
@@ -2827,11 +2849,11 @@ impl AppState {
                 draw_divider(mem_dc, self.layout.filter_band.bottom() - 1, w, &self.theme);
 
                 for (i, &rc) in self.layout.cat_tabs.iter().enumerate() {
-                    let (label, cat) = CATEGORIES[i];
+                    let (_, _, cat) = CATEGORIES[i];
                     draw_underline_tab(
                         mem_dc,
                         rc,
-                        label,
+                        category_label(i),
                         self.options.category == cat,
                         self.hover == HoverTarget::Category(i),
                         false,
@@ -2889,16 +2911,21 @@ impl AppState {
             if self.layout.footer_band.h > 0 {
                 let summary = self.scan_summary.lock();
                 let right_text = if self.selected_rows.len() > 1 {
-                    format!("Đã chọn {} mục", self.selected_rows.len())
+                    if is_en() {
+                        format!("{} selected", self.selected_rows.len())
+                    } else {
+                        format!("Đã chọn {} mục", self.selected_rows.len())
+                    }
                 } else if self.is_scanning.load(Ordering::Relaxed) {
-                    "Đang đồng bộ NTFS...".to_owned()
+                    tr("Đang đồng bộ NTFS...", "Syncing NTFS...").to_owned()
                 } else {
                     let total = format_count(self.engine.total_entries());
+                    let unit = tr("mục", "items");
                     let drives = summary.drives.join(" ");
                     if drives.is_empty() {
-                        format!("{total} mục")
+                        format!("{total} {unit}")
                     } else {
-                        format!("{total} mục · {drives}")
+                        format!("{total} {unit} · {drives}")
                     }
                 };
                 let left_text = if let Some(ref toast) = self.toast_message {
@@ -3441,7 +3468,7 @@ fn draw_highlighted_line(
 fn open_drive_dropdown(state: &mut AppState) {
     let mut items = vec![FluentMenuItem::item(
         IDM_SEARCH_DRIVE_ALL,
-        "Tất cả ổ đĩa NTFS",
+        tr("Tất cả ổ đĩa NTFS", "All NTFS drives"),
         "",
         state.options.drive_filter.is_none(),
     )];
@@ -3454,7 +3481,11 @@ fn open_drive_dropdown(state: &mut AppState) {
                 if upper.is_ascii_uppercase() {
                     items.push(FluentMenuItem::item(
                         IDM_SEARCH_DRIVE_BASE + (upper as u8 - b'A') as usize,
-                        format!("Chỉ tìm ổ {upper}:"),
+                        if is_en() {
+                            format!("Search drive {upper}: only")
+                        } else {
+                            format!("Chỉ tìm ổ {upper}:")
+                        },
                         "",
                         state.options.drive_filter == Some(upper),
                     ));
@@ -3467,7 +3498,7 @@ fn open_drive_dropdown(state: &mut AppState) {
         if state.has_query_text {
             items.push(FluentMenuItem::item(
                 IDM_SEARCH_BOOKMARK_ADD,
-                "Lưu truy vấn làm Bookmark...",
+                tr("Lưu truy vấn làm Bookmark...", "Save query as Bookmark..."),
                 "",
                 false,
             ));
@@ -3510,8 +3541,8 @@ fn open_drive_dropdown(state: &mut AppState) {
 
 fn show_row_context_menu(state: &mut AppState) {
     let pin_label = match state.selected_pinnable() {
-        Some((_, ref target, _)) if state.settings.is_pinned(target) => "Bỏ ghim khỏi đầu danh sách",
-        _ => "Ghim lên đầu",
+        Some((_, ref target, _)) if state.settings.is_pinned(target) => tr("Bỏ ghim khỏi đầu danh sách", "Unpin from top"),
+        _ => tr("Ghim lên đầu", "Pin to top"),
     };
     let in_pinned_list = !state.has_query_text
         && state.options.category == FilterCategory::All
@@ -3520,39 +3551,39 @@ fn show_row_context_menu(state: &mut AppState) {
     let is_recent_row = state
         .launcher_items
         .get(state.selected_idx)
-        .is_some_and(|it| it.kind_tag == "Gần đây");
+        .is_some_and(|it| it.kind_tag == "Gần đây" || it.kind_tag == "Recent");
 
     let mut items = vec![
-        FluentMenuItem::item(IDM_FILE_OPEN, "Mở", "Enter", false),
+        FluentMenuItem::item(IDM_FILE_OPEN, tr("Mở", "Open"), "Enter", false),
         FluentMenuItem::item(IDM_PIN_TOGGLE, pin_label, "", false),
     ];
     if in_pinned_list {
         if state.selected_idx > 0 {
-            items.push(FluentMenuItem::item(IDM_PIN_MOVE_UP, "Đưa ghim lên trên", "Alt+↑", false));
+            items.push(FluentMenuItem::item(IDM_PIN_MOVE_UP, tr("Đưa ghim lên trên", "Move pin up"), "Alt+↑", false));
         }
         if state.selected_idx + 1 < state.settings.pinned_items.len() {
-            items.push(FluentMenuItem::item(IDM_PIN_MOVE_DOWN, "Đưa ghim xuống dưới", "Alt+↓", false));
+            items.push(FluentMenuItem::item(IDM_PIN_MOVE_DOWN, tr("Đưa ghim xuống dưới", "Move pin down"), "Alt+↓", false));
         }
     }
     if is_recent_row {
-        items.push(FluentMenuItem::item(IDM_RECENT_REMOVE, "Xóa khỏi gần đây", "", false));
+        items.push(FluentMenuItem::item(IDM_RECENT_REMOVE, tr("Xóa khỏi gần đây", "Remove from recent"), "", false));
     }
     items.extend([
-        FluentMenuItem::item(IDM_FILE_OPEN_WITH, "Mở bằng...", "", false),
-        FluentMenuItem::item(IDM_FILE_REVEAL, "Mở thư mục chứa", "Ctrl+Enter", false),
+        FluentMenuItem::item(IDM_FILE_OPEN_WITH, tr("Mở bằng...", "Open with..."), "", false),
+        FluentMenuItem::item(IDM_FILE_REVEAL, tr("Mở thư mục chứa", "Open containing folder"), "Ctrl+Enter", false),
         FluentMenuItem::separator(),
-        FluentMenuItem::item(IDM_EDIT_CUT_FILE, "Cắt tệp", "Ctrl+X", false),
-        FluentMenuItem::item(IDM_EDIT_COPY_FILE, "Sao chép tệp", "Ctrl+C", false),
-        FluentMenuItem::item(IDM_EDIT_COPY_PATH, "Sao chép đường dẫn", "Ctrl+Shift+C", false),
-        FluentMenuItem::item(IDM_EDIT_COPY_NAME, "Sao chép tên tệp", "", false),
+        FluentMenuItem::item(IDM_EDIT_CUT_FILE, tr("Cắt tệp", "Cut"), "Ctrl+X", false),
+        FluentMenuItem::item(IDM_EDIT_COPY_FILE, tr("Sao chép tệp", "Copy"), "Ctrl+C", false),
+        FluentMenuItem::item(IDM_EDIT_COPY_PATH, tr("Sao chép đường dẫn", "Copy path"), "Ctrl+Shift+C", false),
+        FluentMenuItem::item(IDM_EDIT_COPY_NAME, tr("Sao chép tên tệp", "Copy file name"), "", false),
         FluentMenuItem::separator(),
-        FluentMenuItem::item(IDM_EDIT_RENAME, "Đổi tên...", "F2", false),
-        FluentMenuItem::danger(IDM_EDIT_DELETE_RECYCLE, "Xóa vào Thùng rác", "Del"),
-        FluentMenuItem::danger(IDM_EDIT_DELETE_PERM, "Xóa vĩnh viễn...", "Shift+Del"),
+        FluentMenuItem::item(IDM_EDIT_RENAME, tr("Đổi tên...", "Rename..."), "F2", false),
+        FluentMenuItem::danger(IDM_EDIT_DELETE_RECYCLE, tr("Xóa vào Thùng rác", "Move to Recycle Bin"), "Del"),
+        FluentMenuItem::danger(IDM_EDIT_DELETE_PERM, tr("Xóa vĩnh viễn...", "Delete permanently..."), "Shift+Del"),
         FluentMenuItem::separator(),
-        FluentMenuItem::item(IDM_VIEW_PREVIEW, "Khung xem trước", "Alt+P", state.settings.show_preview),
-        FluentMenuItem::item(IDM_FILE_EXPORT, "Xuất kết quả (CSV / TXT)...", "Ctrl+S", false),
-        FluentMenuItem::item(IDM_EDIT_PROPERTIES, "Thuộc tính", "Alt+Enter", false),
+        FluentMenuItem::item(IDM_VIEW_PREVIEW, tr("Khung xem trước", "Preview pane"), "Alt+P", state.settings.show_preview),
+        FluentMenuItem::item(IDM_FILE_EXPORT, tr("Xuất kết quả (CSV / TXT)...", "Export results (CSV / TXT)..."), "Ctrl+S", false),
+        FluentMenuItem::item(IDM_EDIT_PROPERTIES, tr("Thuộc tính", "Properties"), "Alt+Enter", false),
     ]);
 
     let mut pt: POINT = unsafe { mem::zeroed() };
@@ -3580,11 +3611,11 @@ fn show_row_context_menu(state: &mut AppState) {
 
 fn show_tray_menu(state: &mut AppState) {
     let items = [
-        FluentMenuItem::item(1, "Mở RSearch", "Alt+Space", false),
-        FluentMenuItem::item(2, "Quét lại ổ đĩa", "F5", false),
-        FluentMenuItem::item(3, "Tùy chọn RSearch...", "Ctrl+P", false),
+        FluentMenuItem::item(1, tr("Mở RSearch", "Open RSearch"), "Alt+Space", false),
+        FluentMenuItem::item(2, tr("Quét lại ổ đĩa", "Rescan drives"), "F5", false),
+        FluentMenuItem::item(3, tr("Tùy chọn RSearch...", "RSearch Settings..."), "Ctrl+P", false),
         FluentMenuItem::separator(),
-        FluentMenuItem::danger(4, "Thoát RSearch", "Ctrl+Q"),
+        FluentMenuItem::danger(4, tr("Thoát RSearch", "Quit RSearch"), "Ctrl+Q"),
     ];
     let mut pt: POINT = unsafe { mem::zeroed() };
     // SAFETY: Querying cursor screen position.
@@ -4124,7 +4155,7 @@ unsafe extern "system" fn main_wnd_proc(
                 HoverTarget::Drive => open_drive_dropdown(state),
                 HoverTarget::Settings => state.handle_command_id(IDM_TOOLS_OPTIONS),
                 HoverTarget::Category(i) => {
-                    let (_, cat) = CATEGORIES[i];
+                    let (_, _, cat) = CATEGORIES[i];
                     if state.options.category != cat {
                         if state.anim_tab_bar.is_none() {
                             state.anim_tab_bar = state.target_tab_bar();
@@ -4256,7 +4287,7 @@ unsafe extern "system" fn main_wnd_proc(
                 HoverTarget::Drive => open_drive_dropdown(state),
                 HoverTarget::Settings => state.handle_command_id(IDM_TOOLS_OPTIONS),
                 HoverTarget::Category(i) => {
-                    let (_, cat) = CATEGORIES[i];
+                    let (_, _, cat) = CATEGORIES[i];
                     if state.options.category != cat {
                         if state.anim_tab_bar.is_none() {
                             state.anim_tab_bar = state.target_tab_bar();
@@ -4335,8 +4366,11 @@ unsafe extern "system" fn main_wnd_proc(
                 });
                 if !still_present {
                     state.options.drive_filter = None;
-                    state.toast_message =
-                        Some(format!("Ổ {selected_drive}: đã ngắt kết nối — chuyển về Tất cả ổ"));
+                    state.toast_message = Some(if is_en() {
+                        format!("Drive {selected_drive}: disconnected — switched to All drives")
+                    } else {
+                        format!("Ổ {selected_drive}: đã ngắt kết nối — chuyển về Tất cả ổ")
+                    });
                 }
             }
             if state.is_expanded() {
@@ -4375,7 +4409,11 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(info) = found {
                 let tag = info.tag_name.clone();
                 state.available_update = Some(info);
-                state.set_toast(format!("Có bản cập nhật mới {tag} — mở Cài đặt → Thông tin để cập nhật"));
+                state.set_toast(if is_en() {
+                    format!("Update {tag} available — open Settings → About to update")
+                } else {
+                    format!("Có bản cập nhật mới {tag} — mở Cài đặt → Thông tin để cập nhật")
+                });
             }
             0
         }
@@ -4936,6 +4974,7 @@ fn main() {
     }
 
     let settings = AppSettings::load();
+    set_lang(Lang::from_u8(settings.language));
     let initial_layout = compute_flow_layout(96, LayoutFlags::default());
     let title = shell::to_wide_null("RSearch");
 
@@ -5010,7 +5049,7 @@ fn main() {
             ptr::null(),
         )
     };
-    let cue = shell::to_wide_null("Tìm kiếm... (gõ /)");
+    let cue = shell::to_wide_null(tr("Tìm kiếm... (gõ /)", "Search... (type /)"));
     allow_uipi_ime_messages(hwnd_edit);
     // SAFETY: Setting large 20px font and cue banner.
     unsafe {

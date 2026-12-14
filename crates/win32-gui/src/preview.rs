@@ -17,6 +17,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
+use crate::i18n::{is_en, tr};
 use crate::layout::{scale_px, BoxRect};
 use crate::shell::{query_detailed_metadata, to_wide_null};
 use crate::theme::{to_win_rect, Palette, ThemeResources};
@@ -199,12 +200,18 @@ impl PreviewData {
         };
 
         let kind_label = if is_dir {
-            "Thư mục".to_owned()
+            tr("Thư mục", "Folder").to_owned()
         } else {
             let base = name
                 .rsplit_once('.')
-                .map(|(_, ext)| format!("Tệp .{}", ext.to_ascii_uppercase()))
-                .unwrap_or_else(|| "Tệp".to_owned());
+                .map(|(_, ext)| {
+                    if is_en() {
+                        format!(".{} File", ext.to_ascii_uppercase())
+                    } else {
+                        format!("Tệp .{}", ext.to_ascii_uppercase())
+                    }
+                })
+                .unwrap_or_else(|| tr("Tệp", "File").to_owned());
             if let Some(ref img) = image {
                 if img.orig_w > 0 && img.orig_h > 0 {
                     format!("{base} · {} × {}", img.orig_w, img.orig_h)
@@ -276,14 +283,20 @@ fn read_folder_snippet(path: &str) -> Option<String> {
         }
     }
     if total == 0 {
-        return Some("Thư mục trống".to_owned());
+        return Some(tr("Thư mục trống", "Empty folder").to_owned());
     }
     dirs.sort_unstable_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
     files.sort_unstable_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
 
     let mut out = String::new();
     if truncated {
-        out.push_str(&format!("Nội dung thư mục ({SCAN_CAP}+ mục):\n"));
+        if is_en() {
+            out.push_str(&format!("Folder contents ({SCAN_CAP}+ items):\n"));
+        } else {
+            out.push_str(&format!("Nội dung thư mục ({SCAN_CAP}+ mục):\n"));
+        }
+    } else if is_en() {
+        out.push_str(&format!("Folder contents ({total} items):\n"));
     } else {
         out.push_str(&format!("Nội dung thư mục ({total} mục):\n"));
     }
@@ -677,7 +690,10 @@ pub fn draw_preview_pane(
                 right: inner_r,
                 bottom: pane.bottom() - pad,
             };
-            let msg = to_wide_null("Chọn một mục để xem thông tin & nội dung xem trước (Alt+P)");
+            let msg = to_wide_null(tr(
+                "Chọn một mục để xem thông tin & nội dung xem trước (Alt+P)",
+                "Select an item to view details & preview (Alt+P)",
+            ));
             DrawTextW(
                 hdc,
                 msg.as_ptr(),
@@ -733,11 +749,11 @@ pub fn draw_preview_pane(
 
         // Metadata rows
         let rows: [(&str, &str); 5] = [
-            ("Kích thước:", &info.size_label),
-            ("Ngày sửa:", &info.modified_label),
-            ("Ngày tạo:", &info.created_label),
-            ("Thuộc tính:", &info.attrs_label),
-            ("Đường dẫn:", &info.path),
+            (tr("Kích thước:", "Size:"), &info.size_label),
+            (tr("Ngày sửa:", "Modified:"), &info.modified_label),
+            (tr("Ngày tạo:", "Created:"), &info.created_label),
+            (tr("Thuộc tính:", "Attributes:"), &info.attrs_label),
+            (tr("Đường dẫn:", "Path:"), &info.path),
         ];
 
         for (label, value) in rows {
@@ -973,7 +989,10 @@ pub fn draw_preview_pane(
                 };
                 SetTextColor(hdc, theme.col_text_muted);
                 let hw = to_wide_null(
-                    "Nhấn Enter để mở tệp, Ctrl+Enter để mở thư mục chứa, Alt+Enter để xem Properties.",
+                    tr(
+                        "Nhấn Enter để mở tệp, Ctrl+Enter để mở thư mục chứa, Alt+Enter để xem Properties.",
+                        "Press Enter to open, Ctrl+Enter to reveal in Explorer, Alt+Enter for Properties.",
+                    ),
                 );
                 DrawTextW(
                     hdc,

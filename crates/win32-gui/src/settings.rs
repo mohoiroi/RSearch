@@ -50,6 +50,8 @@ pub struct AppSettings {
     pub window_opacity: u8,
     /// `0` = Tối (Dark), `1` = Sáng (Light), `2` = Tự động (theo Windows).
     pub theme_mode: u8,
+    /// `0` = Tiếng Việt, `1` = English.
+    pub language: u8,
     pub accent_preset: u8,
     pub custom_accent: Option<u32>,
     pub hotkey_mods: u32,
@@ -113,6 +115,7 @@ impl Default for AppSettings {
             show_search_border: true,
             window_opacity: 236,
             theme_mode: 0,
+            language: 0,
             accent_preset: 0,
             custom_accent: None,
             hotkey_mods: 0x0001, // MOD_ALT
@@ -231,6 +234,7 @@ impl AppSettings {
              show_search_border={}\n\
              window_opacity={}\n\
              theme_mode={}\n\
+             language={}\n\
              accent_preset={}\n\
              hotkey_mods={}\n\
              hotkey_vk={}\n\
@@ -276,6 +280,7 @@ impl AppSettings {
             self.show_search_border,
             self.window_opacity.clamp(178, 255),
             self.theme_mode.min(2),
+            self.language.min(1),
             self.accent_preset.min(4),
             self.hotkey_mods,
             self.hotkey_vk,
@@ -375,6 +380,11 @@ impl AppSettings {
                 "theme_mode" => {
                     if let Ok(tm) = val.parse::<u8>() {
                         s.theme_mode = tm.min(2);
+                    }
+                }
+                "language" => {
+                    if let Ok(lang) = val.parse::<u8>() {
+                        s.language = lang.min(1);
                     }
                 }
                 "accent_preset" => {
