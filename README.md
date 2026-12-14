@@ -1,4 +1,4 @@
-# RSearch
+# <img src="docs/logo.png" alt="RSearch" width="34" align="absmiddle" /> RSearch
 
 > **Trình tìm kiếm tệp NTFS siêu tốc & thanh lệnh tối giản cho Windows 11 — viết bằng Rust + Win32 API thuần.**  
 > **Ultra-fast Windows 11 NTFS file search & native command launcher — written in pure Rust + Win32 API.**
