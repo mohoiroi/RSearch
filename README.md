@@ -7,7 +7,8 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/tag/v0.1)
 [![Size](https://img.shields.io/badge/Portable-0.77%20MB-22C55E?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/download/v0.1/RSearch-win64.zip)
 
-[Hình ảnh / Screenshots](#screenshots) · [Tiếng Việt](#tiếng-việt) · [English](#english) · [Tải về / Download v0.1](https://github.com/mohoiroi/RSearch/releases/tag/v0.1)
+[Tiếng Việt](#tiếng-việt) · [English](#english)  
+[Tải về / Download v0.1](https://github.com/mohoiroi/RSearch/releases/tag/v0.1)
 
 ---
 
