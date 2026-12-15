@@ -3,12 +3,12 @@
 > **Trình tìm kiếm tệp NTFS siêu tốc & thanh lệnh tối giản cho Windows 11 — viết bằng Rust + Win32 API thuần.**  
 > **Ultra-fast Windows 11 NTFS file search & native command launcher — written in pure Rust + Win32 API.**
 
-[![Release v0.2](https://img.shields.io/badge/Release-v0.2-60CDFF?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/tag/v0.2)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/tag/v0.2)
-[![Size](https://img.shields.io/badge/Portable-0.79%20MB-22C55E?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/download/v0.2/RSearch-win64.zip)
+[![Release v0.2.1](https://img.shields.io/badge/Release-v0.2.1-60CDFF?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/tag/v0.2.1)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/tag/v0.2.1)
+[![Size](https://img.shields.io/badge/Portable-0.79%20MB-22C55E?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/download/v0.2.1/RSearch-win64.zip)
 
 [Tiếng Việt](#tiếng-việt) · [English](#english)  
-[Tải về / Download](https://github.com/mohoiroi/RSearch/releases/tag/v0.2)
+[Tải về / Download](https://github.com/mohoiroi/RSearch/releases/tag/v0.2.1)
 
 ---
 
