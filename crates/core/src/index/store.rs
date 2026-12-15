@@ -4,11 +4,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{RwLock, RwLockReadGuard};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::index::search::CategoryExtensions;
 use crate::ntfs::mft::{normalize_frn, EntryFlags, MftNode, MftScanResult, NTFS_ROOT_FRN};
 use crate::ntfs::volume::NtfsError;
+use crate::ntfs::watcher::UsnDelta;
 
 /// Maximum parent-chain hops when resolving a path (prevents infinite loops on corrupted MFT data).
 pub const MAX_PATH_DEPTH: usize = 256;
@@ -437,6 +438,192 @@ impl VolumeIndex {
         }
         Ok(false)
     }
+
+    /// Returns `true` when deleted tombstones or unreferenced arena bytes exceed ~15% overhead.
+    pub fn needs_compaction(&self) -> bool {
+        let total_slots = self.entries.len();
+        if total_slots >= 4_096 {
+            let dead_slots = total_slots.saturating_sub(self.live_count);
+            if dead_slots * 100 >= total_slots * 15 {
+                return true;
+            }
+        }
+        let arena_len = self.arena.len();
+        if arena_len >= 512 * 1024 {
+            let live_bytes: usize = self
+                .entries
+                .iter()
+                .filter(|e| !e.is_deleted())
+                .map(|e| e.name_len as usize)
+                .sum();
+            let wasted = arena_len.saturating_sub(live_bytes);
+            if wasted * 100 >= arena_len * 15 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Rebuilds `entries` and `arena` in-place to reclaim tombstones and dead renamed strings,
+    /// restoring full FRN-sorted binary-search layout with zero `recent_frn_to_idx` overhead.
+    pub fn compact(&mut self) {
+        let mut new_entries = Vec::with_capacity(self.live_count);
+        let live_bytes: usize = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_deleted())
+            .map(|e| e.name_len as usize)
+            .sum();
+        let mut new_arena_bytes = Vec::with_capacity(live_bytes);
+
+        for entry in &self.entries {
+            if entry.is_deleted() {
+                continue;
+            }
+            let name = self.arena.get(entry.name_offset, entry.name_len);
+            let Ok(new_offset) = u32::try_from(new_arena_bytes.len()) else {
+                continue;
+            };
+            new_arena_bytes.extend_from_slice(name.as_bytes());
+            new_entries.push(FileEntry {
+                frn: entry.frn,
+                parent_frn: entry.parent_frn,
+                name_offset: new_offset,
+                name_len: entry.name_len,
+                flags: entry.flags,
+            });
+        }
+
+        if !new_entries.windows(2).all(|w| w[0].frn <= w[1].frn) {
+            new_entries.sort_unstable_by_key(|e| e.frn);
+        }
+
+        let dir_count = new_entries.iter().filter(|e| e.is_dir()).count();
+        let mut dir_frn_to_idx =
+            FxHashMap::with_capacity_and_hasher(dir_count, Default::default());
+        for (idx, entry) in new_entries.iter().enumerate() {
+            if entry.is_dir() {
+                dir_frn_to_idx.insert(entry.frn, idx as u32);
+            }
+        }
+
+        new_entries.shrink_to_fit();
+        let count = new_entries.len();
+        self.arena = StringArena::from_vec(new_arena_bytes);
+        self.entries = new_entries;
+        self.dir_frn_to_idx = dir_frn_to_idx;
+        self.recent_frn_to_idx.clear();
+        self.recent_frn_to_idx.shrink_to_fit();
+        self.sorted_prefix_len = count;
+        self.live_count = count;
+    }
+
+    /// Applies a single [`UsnDelta`] directly to this volume without acquiring locks.
+    pub fn apply_usn_delta(&mut self, delta: &UsnDelta) -> bool {
+        match delta {
+            UsnDelta::AddOrUpdate {
+                frn,
+                parent_frn,
+                name,
+                is_dir,
+            } => self.add_or_update(*frn, *parent_frn, name, *is_dir).is_ok(),
+            UsnDelta::Remove { frn } => self.remove_by_frn(*frn),
+            UsnDelta::Rename {
+                frn,
+                parent_frn,
+                name,
+                is_dir,
+            } => match self.rename_by_frn(*frn, *parent_frn, name, Some(*is_dir)) {
+                Ok(true) => true,
+                Ok(false) => self.add_or_update(*frn, *parent_frn, name, *is_dir).is_ok(),
+                Err(_) => false,
+            },
+        }
+    }
+
+    /// Computes the set of directory FRNs excluded by `patterns` (including all descendant directories)
+    /// in O(D) over directories only, so file scans skip entire excluded subtrees in O(1).
+    pub fn build_excluded_dir_set(&self, patterns: &[String]) -> FxHashSet<u64> {
+        let mut excluded = FxHashSet::default();
+        if patterns.is_empty() || self.dir_frn_to_idx.is_empty() {
+            return excluded;
+        }
+        let has_path_pat = patterns.iter().any(|p| p.contains('\\') || p.contains(':'));
+        let mut state: FxHashMap<u64, u8> =
+            FxHashMap::with_capacity_and_hasher(self.dir_frn_to_idx.len(), Default::default());
+
+        let mut stack: Vec<u64> = Vec::with_capacity(32);
+        for (&dir_frn, &dir_idx) in &self.dir_frn_to_idx {
+            if state.contains_key(&dir_frn) {
+                continue;
+            }
+            stack.clear();
+            let mut cur_frn = dir_frn;
+            let mut cur_idx = dir_idx;
+            let mut inherited_excl = false;
+
+            for _ in 0..MAX_PATH_DEPTH {
+                if let Some(&st) = state.get(&cur_frn) {
+                    inherited_excl = st == 2;
+                    break;
+                }
+                let Some(entry) = self.entries.get(cur_idx as usize) else {
+                    break;
+                };
+                if entry.is_deleted() {
+                    break;
+                }
+                let name = self.name_of(entry);
+                let direct_match = name_matches_any_exclude(name, patterns)
+                    || (has_path_pat
+                        && self.resolve_path(cur_idx).is_some_and(|p| {
+                            let lp = p.to_ascii_lowercase();
+                            patterns.iter().any(|pat| {
+                                (pat.contains('\\') || pat.contains(':')) && lp.contains(pat.as_str())
+                            })
+                        }));
+                stack.push(cur_frn);
+                if direct_match {
+                    inherited_excl = true;
+                    break;
+                }
+                let parent = normalize_frn(entry.parent_frn);
+                if parent == NTFS_ROOT_FRN || parent == cur_frn {
+                    break;
+                }
+                let Some(&p_idx) = self.dir_frn_to_idx.get(&parent) else {
+                    break;
+                };
+                cur_frn = parent;
+                cur_idx = p_idx;
+            }
+
+            let mark = if inherited_excl { 2u8 } else { 1u8 };
+            for f in &stack {
+                state.insert(*f, mark);
+                if inherited_excl {
+                    excluded.insert(*f);
+                }
+            }
+        }
+        excluded
+    }
+}
+
+/// Checks if a single entry name matches any non-path exclude pattern (case-insensitive substring).
+#[inline]
+pub fn name_matches_any_exclude(name: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    patterns.iter().any(|pat| {
+        if pat.contains('\\') || pat.contains(':') {
+            false
+        } else {
+            lower.contains(pat.as_str())
+        }
+    })
 }
 
 /// Summary statistics for a single indexed volume.
@@ -454,6 +641,7 @@ pub struct VolumeStats {
 pub struct IndexEngine {
     volumes: RwLock<FxHashMap<char, VolumeIndex>>,
     category_exts: RwLock<CategoryExtensions>,
+    exclude_patterns: RwLock<Vec<String>>,
     mutation_epoch: AtomicU64,
 }
 
@@ -462,8 +650,26 @@ impl IndexEngine {
         Self {
             volumes: RwLock::new(FxHashMap::default()),
             category_exts: RwLock::new(CategoryExtensions::default()),
+            exclude_patterns: RwLock::new(Vec::new()),
             mutation_epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Sets case-insensitive exclude patterns (folder names or path fragments like `node_modules`, `.git`, `c:\windows\winsxs`).
+    pub fn set_exclude_patterns(&self, patterns: Vec<String>) {
+        let mut cleaned: Vec<String> = patterns
+            .into_iter()
+            .map(|p| p.trim().replace('/', "\\").to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        cleaned.sort_unstable();
+        cleaned.dedup();
+        *self.exclude_patterns.write() = cleaned;
+        self.bump_epoch();
+    }
+
+    pub(crate) fn read_exclude_patterns(&self) -> RwLockReadGuard<'_, Vec<String>> {
+        self.exclude_patterns.read()
     }
 
     /// Monotonically increasing counter bumped on every index or category-extension change.
@@ -599,6 +805,54 @@ impl IndexEngine {
         if let Some(vol) = self.volumes.write().get_mut(&drive) {
             vol.next_usn = next_usn;
         }
+    }
+
+    /// Applies a batch of [`UsnDelta`] events on `volume` under a SINGLE write lock and bumps
+    /// `mutation_epoch` at most once, avoiding lock contention during bulk filesystem churn.
+    pub fn apply_usn_batch(
+        &self,
+        volume: char,
+        deltas: &[UsnDelta],
+        new_next_usn: Option<i64>,
+    ) -> usize {
+        if deltas.is_empty() && new_next_usn.is_none() {
+            return 0;
+        }
+        let drive = volume.to_ascii_uppercase();
+        let mut guard = self.volumes.write();
+        let vol = guard.entry(drive).or_insert_with(|| VolumeIndex::new(drive));
+        let mut applied = 0usize;
+        for delta in deltas {
+            if vol.apply_usn_delta(delta) {
+                applied += 1;
+            }
+        }
+        if let Some(usn) = new_next_usn {
+            vol.next_usn = usn;
+        }
+        drop(guard);
+        if applied > 0 {
+            self.bump_epoch();
+        }
+        applied
+    }
+
+    /// Compacts any volume whose tombstone or dead-arena overhead exceeds ~15%.
+    /// Returns the number of volumes compacted.
+    pub fn compact_if_needed(&self) -> usize {
+        let mut guard = self.volumes.write();
+        let mut compacted = 0usize;
+        for vol in guard.values_mut() {
+            if vol.needs_compaction() {
+                vol.compact();
+                compacted += 1;
+            }
+        }
+        drop(guard);
+        if compacted > 0 {
+            self.bump_epoch();
+        }
+        compacted
     }
 
     /// Returns total indexed live entries across all mounted volumes.

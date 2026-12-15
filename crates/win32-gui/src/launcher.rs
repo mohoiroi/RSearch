@@ -696,7 +696,7 @@ pub fn search_launcher(
                 LauncherAction::OpenApp(t) | LauncherAction::OpenSetting(t) => t.as_str(),
                 _ => "",
             };
-            item.score += frecency.boost_for(target);
+            item.score += frecency.boost_for_query(target, trimmed);
         }
         mixed.extend(frecency.search_files(trimmed, 3));
         mixed.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.len().cmp(&b.title.len())));
@@ -841,6 +841,7 @@ pub struct FrecencyEntry {
     pub title: String,
     folded_lower: String,
     acronym: String,
+    last_query: String,
     pub count: u32,
     pub last_used: u64,
     cached_fs: Cell<Option<(bool, bool, u64)>>,
@@ -873,12 +874,22 @@ impl FrecencyStore {
         let _ = fs::write(path, self.to_tsv());
     }
 
+    #[allow(dead_code)]
     pub fn record(&mut self, kind: u8, target: &str, title: &str) {
+        self.record_with_query(kind, target, title, "");
+    }
+
+    /// Records a launch along with the search query prefix that led to it, enabling query-affinity boosting.
+    pub fn record_with_query(&mut self, kind: u8, target: &str, title: &str, query: &str) {
         let target_clean = target.replace(['\t', '\r', '\n'], "");
         let title_clean = title.replace(['\t', '\r', '\n'], "");
         if target_clean.is_empty() || title_clean.is_empty() {
             return;
         }
+        let q_clean = fold_diacritics(query.trim())
+            .to_lowercase()
+            .replace(['\t', '\r', '\n'], "");
+        let q_clean: String = q_clean.chars().take(32).collect();
         let now = unix_now_secs();
         let folded_lower = fold_diacritics(&title_clean).to_lowercase();
         let acronym = build_acronym(&folded_lower);
@@ -892,6 +903,9 @@ impl FrecencyStore {
             existing.title = title_clean;
             existing.folded_lower = folded_lower;
             existing.acronym = acronym;
+            if q_clean.len() >= 2 {
+                existing.last_query = q_clean;
+            }
             existing.cached_fs.set(None);
         } else {
             self.entries.push(FrecencyEntry {
@@ -900,6 +914,7 @@ impl FrecencyStore {
                 title: title_clean,
                 folded_lower,
                 acronym,
+                last_query: if q_clean.len() >= 2 { q_clean } else { String::new() },
                 count: 1,
                 last_used: now,
                 cached_fs: Cell::new(None),
@@ -926,8 +941,8 @@ impl FrecencyStore {
         self.entries.shrink_to_fit();
     }
 
-    /// Returns a ranking bonus (`0..=140`) for a previously launched app/setting target.
-    pub fn boost_for(&self, target: &str) -> i32 {
+    /// Returns a ranking bonus (`0..=220`) for a previously launched target, including query-prefix affinity.
+    pub fn boost_for_query(&self, target: &str, query: &str) -> i32 {
         if target.is_empty() {
             return 0;
         }
@@ -939,7 +954,23 @@ impl FrecencyStore {
             return 0;
         };
         let now = unix_now_secs();
-        (raw_frecency(e, now).min(140)) as i32
+        let base = (raw_frecency(e, now).min(140)) as i32;
+        let q = fold_diacritics(query.trim()).to_lowercase();
+        let affinity = if q.len() >= 2
+            && !e.last_query.is_empty()
+            && (e.last_query.starts_with(&q) || q.starts_with(&e.last_query))
+        {
+            80
+        } else {
+            0
+        };
+        base + affinity
+    }
+
+    /// Returns a ranking bonus (`0..=140`) for a previously launched app/setting target.
+    #[allow(dead_code)]
+    pub fn boost_for(&self, target: &str) -> i32 {
+        self.boost_for_query(target, "")
     }
 
     /// Searches learned files (`kind == 0`) so frequently opened files jump straight to #1.
@@ -955,9 +986,19 @@ impl FrecencyStore {
             if e.kind != FRECENCY_KIND_FILE {
                 continue;
             }
+            let affinity = if !e.last_query.is_empty()
+                && (e.last_query.starts_with(&q) || q.starts_with(&e.last_query))
+            {
+                80
+            } else {
+                0
+            };
             if let Some(base) = score_match(&e.folded_lower, &e.acronym, &q) {
                 let bonus = (raw_frecency(e, now).min(140)) as i32;
-                ranked.push((base + bonus + 15, e));
+                ranked.push((base + bonus + affinity + 15, e));
+            } else if affinity > 0 {
+                let bonus = (raw_frecency(e, now).min(140)) as i32;
+                ranked.push((60 + bonus + affinity, e));
             }
         }
         ranked.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1040,8 +1081,8 @@ impl FrecencyStore {
         let mut out = String::with_capacity(self.entries.len() * 64);
         for e in &self.entries {
             out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\n",
-                e.kind, e.count, e.last_used, e.title, e.target
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                e.kind, e.count, e.last_used, e.title, e.target, e.last_query
             ));
         }
         out
@@ -1050,7 +1091,7 @@ impl FrecencyStore {
     pub fn from_tsv(text: &str) -> Self {
         let mut entries = Vec::new();
         for line in text.lines() {
-            let mut parts = line.splitn(5, '\t');
+            let mut parts = line.splitn(6, '\t');
             let (Some(k), Some(c), Some(lu), Some(t), Some(tgt)) = (
                 parts.next(),
                 parts.next(),
@@ -1060,6 +1101,7 @@ impl FrecencyStore {
             ) else {
                 continue;
             };
+            let last_query = parts.next().unwrap_or("").to_owned();
             if let (Ok(kind), Ok(count), Ok(last_used)) =
                 (k.parse::<u8>(), c.parse::<u32>(), lu.parse::<u64>())
             {
@@ -1072,6 +1114,7 @@ impl FrecencyStore {
                         title: t.to_owned(),
                         folded_lower,
                         acronym,
+                        last_query,
                         count: count.max(1),
                         last_used,
                         cached_fs: Cell::new(None),

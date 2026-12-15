@@ -5,8 +5,8 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetLogicalDrives, GetVolumeInformationW, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    CreateFileW, GetLogicalDrives, GetVolumeInformationW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
 /// Errors that can occur when opening or reading an NTFS volume.
@@ -63,6 +63,15 @@ impl NtfsVolume {
     ///
     /// Returns [`NtfsError::AccessDenied`] if the process lacks Administrator privileges.
     pub fn open(drive_letter: char) -> Result<Self, NtfsError> {
+        Self::open_with_flags(drive_letter, 0)
+    }
+
+    /// Opens an overlapped (async event-driven) read-only handle to the NTFS volume for `drive_letter`.
+    pub fn open_overlapped(drive_letter: char) -> Result<Self, NtfsError> {
+        Self::open_with_flags(drive_letter, FILE_FLAG_OVERLAPPED)
+    }
+
+    fn open_with_flags(drive_letter: char, flags_and_attrs: u32) -> Result<Self, NtfsError> {
         if !drive_letter.is_ascii_alphabetic() {
             return Err(NtfsError::InvalidDriveLetter(drive_letter));
         }
@@ -88,7 +97,7 @@ impl NtfsVolume {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 ptr::null(),
                 OPEN_EXISTING,
-                0,
+                flags_and_attrs,
                 ptr::null_mut(),
             )
         };

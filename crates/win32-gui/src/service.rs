@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use fastfind_core::{
-    list_ntfs_drives, read_usn_deltas, scan_mft, IndexEngine, NtfsVolume, UsnDelta, VolumeIndex,
+    list_ntfs_drives, scan_mft, wait_usn_deltas_overlapped, IndexEngine, NtfsVolume, UsnDelta,
+    VolumeIndex, WinEvent,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_JOURNAL_ENTRY_DELETED, ERROR_PIPE_CONNECTED,
@@ -21,7 +22,9 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows_sys::Win32::Storage::FileSystem::{PIPE_ACCESS_DUPLEX, WRITE_DAC};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -87,40 +90,6 @@ enum PendingPipeDelta {
 
 const MAX_PENDING_HIDDEN_DELTAS: usize = 2_048;
 
-fn apply_pending_delta(engine: &IndexEngine, delta: PendingPipeDelta) {
-    match delta {
-        PendingPipeDelta::AddOrUpdate {
-            drive,
-            frn,
-            parent_frn,
-            is_dir,
-            name,
-        } => {
-            let _ = engine.add_or_update(drive, frn, parent_frn, &name, is_dir);
-        }
-        PendingPipeDelta::Rename {
-            drive,
-            frn,
-            parent_frn,
-            is_dir,
-            name,
-        } => {
-            match engine.rename_by_frn(drive, frn, parent_frn, &name, Some(is_dir)) {
-                Ok(true) => {}
-                _ => {
-                    let _ = engine.add_or_update(drive, frn, parent_frn, &name, is_dir);
-                }
-            }
-        }
-        PendingPipeDelta::Remove { drive, frn } => {
-            engine.remove_by_frn(drive, frn);
-        }
-        PendingPipeDelta::NextUsn { drive, next_usn } => {
-            engine.update_next_usn(drive, next_usn);
-        }
-    }
-}
-
 fn flush_pending_queue(engine: &IndexEngine, pending: &Mutex<Vec<PendingPipeDelta>>) -> bool {
     let drained: Vec<PendingPipeDelta> = {
         let mut q = pending.lock();
@@ -131,8 +100,52 @@ fn flush_pending_queue(engine: &IndexEngine, pending: &Mutex<Vec<PendingPipeDelt
         mem::swap(&mut *q, &mut out);
         out
     };
-    for delta in drained {
-        apply_pending_delta(engine, delta);
+    // Group deltas by drive so each volume acquires at most ONE write lock per flush.
+    let mut by_drive: Vec<(char, Vec<UsnDelta>, Option<i64>)> = Vec::new();
+    for item in drained {
+        let drive = match &item {
+            PendingPipeDelta::AddOrUpdate { drive, .. }
+            | PendingPipeDelta::Rename { drive, .. }
+            | PendingPipeDelta::Remove { drive, .. }
+            | PendingPipeDelta::NextUsn { drive, .. } => *drive,
+        };
+        let slot = if let Some(pos) = by_drive.iter().position(|(d, _, _)| *d == drive) {
+            &mut by_drive[pos]
+        } else {
+            by_drive.push((drive, Vec::new(), None));
+            by_drive.last_mut().unwrap()
+        };
+        match item {
+            PendingPipeDelta::AddOrUpdate {
+                frn,
+                parent_frn,
+                is_dir,
+                name,
+                ..
+            } => slot.1.push(UsnDelta::AddOrUpdate {
+                frn,
+                parent_frn,
+                name,
+                is_dir,
+            }),
+            PendingPipeDelta::Rename {
+                frn,
+                parent_frn,
+                is_dir,
+                name,
+                ..
+            } => slot.1.push(UsnDelta::Rename {
+                frn,
+                parent_frn,
+                name,
+                is_dir,
+            }),
+            PendingPipeDelta::Remove { frn, .. } => slot.1.push(UsnDelta::Remove { frn }),
+            PendingPipeDelta::NextUsn { next_usn, .. } => slot.2 = Some(next_usn),
+        }
+    }
+    for (drive, deltas, last_usn) in by_drive {
+        engine.apply_usn_batch(drive, &deltas, last_usn);
     }
     true
 }
@@ -233,6 +246,10 @@ pub fn handle_cli_service_args() -> bool {
     }
     if args.iter().any(|a| a == "--uninstall-service") {
         let _ = stop_and_uninstall_service();
+        return true;
+    }
+    if args.iter().any(|a| a == "--restart-service") {
+        let _ = restart_existing_service();
         return true;
     }
     false
@@ -586,6 +603,18 @@ fn stop_existing_service() -> Result<(), u32> {
     Ok(())
 }
 
+fn restart_existing_service() -> Result<(), u32> {
+    let _ = stop_existing_service();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if query_service_status() != ServiceStatusKind::Running {
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    start_existing_service()
+}
+
 fn stop_and_uninstall_service() -> Result<(), u32> {
     let svc_name = to_wide_null(SERVICE_NAME);
     // SAFETY: Opening local SCM to stop and delete `RSearchService`.
@@ -675,9 +704,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     set_svc_status(SERVICE_STOPPED, 0);
 }
 
-fn create_authenticated_pipe() -> HANDLE {
-    // Allow Authenticated Users, Administrators, and LocalSystem full read/write access to the pipe.
-    let sddl = to_wide_null("D:(A;;GA;;;AU)(A;;GA;;;BA)(A;;GA;;;SY)");
+fn create_authenticated_pipe(first_instance: bool) -> HANDLE {
+    // Grant Authenticated Users strictly read/write (`GRGW`), while Admins & LocalSystem retain full access.
+    let sddl = to_wide_null("D:(A;;GRGW;;;AU)(A;;GA;;;BA)(A;;GA;;;SY)");
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: Converting well-formed SDDL string into a heap-allocated security descriptor.
     let ok = unsafe {
@@ -698,11 +727,16 @@ fn create_authenticated_pipe() -> HANDLE {
         bInheritHandle: 0,
     };
     let pipe_w = to_wide_null(PIPE_NAME);
+    let open_mode = if first_instance {
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        PIPE_ACCESS_DUPLEX
+    };
     // SAFETY: Creating named pipe with valid `SECURITY_ATTRIBUTES`; `sd` is freed immediately after.
     let h = unsafe {
         let handle = CreateNamedPipeW(
             pipe_w.as_ptr(),
-            PIPE_ACCESS_DUPLEX | WRITE_DAC,
+            open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES,
             64 * 1024,
@@ -719,12 +753,15 @@ fn create_authenticated_pipe() -> HANDLE {
 fn run_pipe_server_loop() {
     let _ = SERVICE_NO_CHANGE;
     trim_working_set();
+    let mut is_first = true;
     while !SERVICE_STOP.load(Ordering::SeqCst) {
-        let h = create_authenticated_pipe();
+        let h = create_authenticated_pipe(is_first);
         if h == INVALID_HANDLE_VALUE {
+            is_first = false;
             thread::sleep(Duration::from_millis(250));
             continue;
         }
+        is_first = false;
         // SAFETY: `h` is a valid named pipe handle created above.
         let connected = unsafe {
             let ok = ConnectNamedPipe(h, ptr::null_mut());
@@ -800,109 +837,152 @@ fn handle_pipe_client(mut pipe: File) {
                 let drive = (entry[0] as char).to_ascii_uppercase();
                 let jid = u64::from_le_bytes(entry[1..9].try_into().unwrap());
                 let nusn = i64::from_le_bytes(entry[9..17].try_into().unwrap());
-                if let Ok(vol) = NtfsVolume::open(drive) {
+                if let Ok(vol) = NtfsVolume::open_overlapped(drive) {
                     tracked.push((vol, jid, nusn));
                 }
             }
 
-            let mut aligned_buf = vec![0u64; (32 * 1024) / mem::size_of::<u64>()];
-            let mut w = BufWriter::with_capacity(4 * 1024, pipe);
-            let mut last_hb = Instant::now();
-            let mut last_trim = Instant::now();
-            let mut idle_ticks: u32 = 0;
+            let Some(client_stop_event) = WinEvent::new_manual_reset() else {
+                return;
+            };
+            let client_stop = Arc::new(AtomicBool::new(false));
+            let stop_ev = Arc::new(client_stop_event);
+            let writer = Arc::new(Mutex::new(BufWriter::with_capacity(4 * 1024, pipe)));
             trim_working_set();
 
-            while !SERVICE_STOP.load(Ordering::SeqCst) {
-                let mut any_sent = false;
-                for (vol, jid, nusn) in &mut tracked {
-                    let drive_b = vol.drive_letter() as u8;
-                    let prev_usn = *nusn;
-                    match read_usn_deltas(vol, *jid, nusn, &mut aligned_buf) {
-                        Ok(deltas) => {
-                            for d in deltas {
-                                let res = match d {
-                                    UsnDelta::AddOrUpdate {
-                                        frn,
-                                        parent_frn,
-                                        name,
-                                        is_dir,
-                                    } => write_name_frame(
-                                        &mut w,
-                                        FRAME_ADD_UPDATE,
-                                        drive_b,
-                                        frn,
-                                        parent_frn,
-                                        is_dir,
-                                        &name,
-                                    ),
-                                    UsnDelta::Rename {
-                                        frn,
-                                        parent_frn,
-                                        name,
-                                        is_dir,
-                                    } => write_name_frame(
-                                        &mut w,
-                                        FRAME_RENAME,
-                                        drive_b,
-                                        frn,
-                                        parent_frn,
-                                        is_dir,
-                                        &name,
-                                    ),
-                                    UsnDelta::Remove { frn } => {
-                                        let mut buf = [0u8; 10];
-                                        buf[0] = FRAME_REMOVE;
-                                        buf[1] = drive_b;
-                                        buf[2..10].copy_from_slice(&frn.to_le_bytes());
-                                        w.write_all(&buf)
+            // Event-driven OVERLAPPED USN watcher per volume: sleeps in kernel with 0% idle CPU,
+            // wakes in < 1 ms on NTFS changes, and sends a lightweight 30 s heartbeat for disconnect detection.
+            thread::scope(|scope| {
+                // Service-stop forwarder so SCM shutdown cancels all overlapped waits promptly.
+                let cs_fwd = Arc::clone(&client_stop);
+                let ev_fwd = Arc::clone(&stop_ev);
+                let w_hb = Arc::clone(&writer);
+                scope.spawn(move || {
+                    let mut last_hb = Instant::now();
+                    let mut last_trim = Instant::now();
+                    while !cs_fwd.load(Ordering::Relaxed) {
+                        if SERVICE_STOP.load(Ordering::SeqCst) {
+                            cs_fwd.store(true, Ordering::Relaxed);
+                            ev_fwd.signal();
+                            break;
+                        }
+                        if last_hb.elapsed() >= Duration::from_secs(30) {
+                            let mut g = w_hb.lock();
+                            if g.write_all(&[FRAME_HEARTBEAT, 0]).is_err() || g.flush().is_err() {
+                                cs_fwd.store(true, Ordering::Relaxed);
+                                ev_fwd.signal();
+                                break;
+                            }
+                            last_hb = Instant::now();
+                        }
+                        if last_trim.elapsed() >= Duration::from_secs(60) {
+                            trim_working_set();
+                            last_trim = Instant::now();
+                        }
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                });
+
+                for (vol, jid, mut nusn) in tracked {
+                    let cs = Arc::clone(&client_stop);
+                    let ev = Arc::clone(&stop_ev);
+                    let w_shared = Arc::clone(&writer);
+                    scope.spawn(move || {
+                        let Some(io_ev) = WinEvent::new_manual_reset() else {
+                            return;
+                        };
+                        let drive_b = vol.drive_letter() as u8;
+                        let mut aligned_buf = vec![0u64; (32 * 1024) / mem::size_of::<u64>()];
+                        let mut utf16_scratch = Vec::with_capacity(128);
+                        let mut deltas = Vec::with_capacity(64);
+
+                        while !cs.load(Ordering::Relaxed) && !SERVICE_STOP.load(Ordering::SeqCst) {
+                            match wait_usn_deltas_overlapped(
+                                &vol,
+                                jid,
+                                &mut nusn,
+                                &mut aligned_buf,
+                                &io_ev,
+                                &ev,
+                                30_000,
+                                &mut utf16_scratch,
+                                &mut deltas,
+                            ) {
+                                Ok(true) => {
+                                    let mut w = w_shared.lock();
+                                    for d in deltas.drain(..) {
+                                        let res = match d {
+                                            UsnDelta::AddOrUpdate {
+                                                frn,
+                                                parent_frn,
+                                                name,
+                                                is_dir,
+                                            } => write_name_frame(
+                                                &mut *w,
+                                                FRAME_ADD_UPDATE,
+                                                drive_b,
+                                                frn,
+                                                parent_frn,
+                                                is_dir,
+                                                &name,
+                                            ),
+                                            UsnDelta::Rename {
+                                                frn,
+                                                parent_frn,
+                                                name,
+                                                is_dir,
+                                            } => write_name_frame(
+                                                &mut *w,
+                                                FRAME_RENAME,
+                                                drive_b,
+                                                frn,
+                                                parent_frn,
+                                                is_dir,
+                                                &name,
+                                            ),
+                                            UsnDelta::Remove { frn } => {
+                                                let mut buf = [0u8; 10];
+                                                buf[0] = FRAME_REMOVE;
+                                                buf[1] = drive_b;
+                                                buf[2..10].copy_from_slice(&frn.to_le_bytes());
+                                                w.write_all(&buf)
+                                            }
+                                        };
+                                        if res.is_err() {
+                                            cs.store(true, Ordering::Relaxed);
+                                            ev.signal();
+                                            return;
+                                        }
                                     }
-                                };
-                                if res.is_err() {
+                                    let mut buf = [0u8; 10];
+                                    buf[0] = FRAME_NEXT_USN;
+                                    buf[1] = drive_b;
+                                    buf[2..10].copy_from_slice(&nusn.to_le_bytes());
+                                    if w.write_all(&buf).is_err() || w.flush().is_err() {
+                                        cs.store(true, Ordering::Relaxed);
+                                        ev.signal();
+                                        return;
+                                    }
+                                    drop(w);
+                                    thread::sleep(Duration::from_millis(25));
+                                }
+                                Ok(false) => {}
+                                Err(code) if code == ERROR_JOURNAL_ENTRY_DELETED => {
+                                    let mut w = w_shared.lock();
+                                    let _ = w.write_all(&[FRAME_RESCAN, drive_b]);
+                                    let _ = w.flush();
+                                    cs.store(true, Ordering::Relaxed);
+                                    ev.signal();
                                     return;
                                 }
-                                any_sent = true;
-                            }
-                            if *nusn != prev_usn {
-                                let mut buf = [0u8; 10];
-                                buf[0] = FRAME_NEXT_USN;
-                                buf[1] = drive_b;
-                                buf[2..10].copy_from_slice(&nusn.to_le_bytes());
-                                if w.write_all(&buf).is_err() {
-                                    return;
+                                Err(_) => {
+                                    thread::sleep(Duration::from_secs(1));
                                 }
-                                any_sent = true;
                             }
                         }
-                        Err(code) if code == ERROR_JOURNAL_ENTRY_DELETED => {
-                            let _ = w.write_all(&[FRAME_RESCAN, drive_b]);
-                            let _ = w.flush();
-                            return;
-                        }
-                        Err(_) => {}
-                    }
+                    });
                 }
-                if any_sent {
-                    if w.flush().is_err() {
-                        return;
-                    }
-                    last_hb = Instant::now();
-                    idle_ticks = 0;
-                } else {
-                    idle_ticks = idle_ticks.saturating_add(1);
-                    if last_hb.elapsed() >= Duration::from_secs(30) {
-                        if w.write_all(&[FRAME_HEARTBEAT, 0]).is_err() || w.flush().is_err() {
-                            return;
-                        }
-                        last_hb = Instant::now();
-                    }
-                    if last_trim.elapsed() >= Duration::from_secs(60) {
-                        trim_working_set();
-                        last_trim = Instant::now();
-                    }
-                }
-                let sleep_ms = if idle_ticks >= 8 { 1_500 } else { 500 };
-                thread::sleep(Duration::from_millis(sleep_ms));
-            }
+            });
         }
         _ => {}
     }

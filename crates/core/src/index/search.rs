@@ -1,7 +1,7 @@
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 
-use crate::index::store::{FileEntry, IndexEngine, VolumeIndex};
+use crate::index::store::{name_matches_any_exclude, FileEntry, IndexEngine, VolumeIndex};
 
 /// Default maximum number of results for which full paths are lazily resolved.
 pub const DEFAULT_SEARCH_LIMIT: usize = 200;
@@ -1176,6 +1176,99 @@ fn matches_word_boundary_acronym(hay: &[u8], needle_lower: &[u8]) -> bool {
     false
 }
 
+/// Zero-allocation Damerau-Levenshtein distance <= 1 check between lowercase ASCII `needle`
+/// and any word token (or stem) in `hay` (handles 1 transposition, insertion, deletion, or substitution).
+#[inline]
+fn is_edit_distance_at_most_one(a: &[u8], b: &[u8]) -> bool {
+    let la = a.len();
+    let lb = b.len();
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    if la == lb {
+        let mut diffs = 0usize;
+        let mut i = 0usize;
+        while i < la {
+            if a[i].to_ascii_lowercase() != b[i] {
+                // Adjacent transposition check (`dosc` vs `docs`).
+                if i + 1 < la
+                    && a[i].to_ascii_lowercase() == b[i + 1]
+                    && a[i + 1].to_ascii_lowercase() == b[i]
+                {
+                    diffs += 1;
+                    i += 2;
+                    if diffs > 1 {
+                        return false;
+                    }
+                    continue;
+                }
+                diffs += 1;
+                if diffs > 1 {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        return diffs <= 1;
+    }
+    // Insertion / deletion (lengths differ by 1): `shorter` vs `longer`.
+    let (shorter, longer, shorter_is_hay) = if la < lb { (a, b, true) } else { (b, a, false) };
+    let (mut si, mut li, mut skipped) = (0usize, 0usize, false);
+    while si < shorter.len() && li < longer.len() {
+        let sc = if shorter_is_hay {
+            shorter[si].to_ascii_lowercase()
+        } else {
+            shorter[si]
+        };
+        let lc = if shorter_is_hay {
+            longer[li]
+        } else {
+            longer[li].to_ascii_lowercase()
+        };
+        if sc == lc {
+            si += 1;
+            li += 1;
+        } else if !skipped {
+            skipped = true;
+            li += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks if any word token or filename stem in `hay` is within edit distance 1 of lowercase `needle`.
+#[inline]
+fn matches_typo_fuzzy(hay: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if !(3..=24).contains(&nlen) || hay.len() < 2 {
+        return false;
+    }
+    // Check stem (before last `.`) first.
+    let stem = match memchr::memrchr(b'.', hay) {
+        Some(dot) if dot > 0 => &hay[..dot],
+        _ => hay,
+    };
+    if is_edit_distance_at_most_one(stem, needle_lower) {
+        return true;
+    }
+    // Check individual word tokens split by non-alphanumeric separators.
+    let mut start = 0usize;
+    for (i, &b) in stem.iter().enumerate() {
+        if !b.is_ascii_alphanumeric() {
+            if i > start && is_edit_distance_at_most_one(&stem[start..i], needle_lower) {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    if stem.len() > start && is_edit_distance_at_most_one(&stem[start..], needle_lower) {
+        return true;
+    }
+    false
+}
+
 /// Computes `(0 = exact/stem, 1 = prefix, 2 = general)` from an ASCII match byte offset in O(1).
 #[inline]
 fn ascii_rank_from_pos(name_bytes: &[u8], needle_len: usize, pos: usize) -> u8 {
@@ -1616,6 +1709,7 @@ impl IndexEngine {
         let query = SearchQuery::parse_with_options(query_str, options);
         let volumes_guard = self.read_volumes();
         let exts_guard = self.read_category_exts();
+        let excludes_guard = self.read_exclude_patterns();
         let wanted_drive = options.drive_filter.map(|c| c.to_ascii_uppercase());
 
         let mut volumes: Vec<&VolumeIndex> = volumes_guard
@@ -1628,6 +1722,8 @@ impl IndexEngine {
         let mut candidates: Vec<(u8, u16, usize, u32)> = Vec::new();
 
         for (vol_idx, vol) in volumes.iter().enumerate() {
+            let excl_dirs = vol.build_excluded_dir_set(&excludes_guard);
+            let has_excludes = !excludes_guard.is_empty();
             let mut matched: Vec<(u8, u16, usize, u32)> = vol
                 .entries
                 .par_iter()
@@ -1636,7 +1732,17 @@ impl IndexEngine {
                     if entry.is_deleted() {
                         return None;
                     }
+                    if has_excludes {
+                        if excl_dirs.contains(&entry.parent_frn)
+                            || (entry.is_dir() && excl_dirs.contains(&entry.frn))
+                        {
+                            return None;
+                        }
+                    }
                     let name = vol.name_of(entry);
+                    if has_excludes && name_matches_any_exclude(name, &excludes_guard) {
+                        return None;
+                    }
                     query
                         .match_rank(vol, idx as u32, entry, name, &exts_guard)
                         .map(|rank| (rank, entry.name_len, vol_idx, idx as u32))
@@ -1710,6 +1816,8 @@ impl IndexEngine {
         let query = SearchQuery::parse_with_options(query_str, options);
         let volumes_guard = self.read_volumes();
         let exts_guard = self.read_category_exts();
+        let excludes_guard = self.read_exclude_patterns();
+        let has_excludes = !excludes_guard.is_empty();
         let wanted_drive = options.drive_filter.map(|c| c.to_ascii_uppercase());
 
         let mut volumes: Vec<&VolumeIndex> = volumes_guard
@@ -1733,6 +1841,17 @@ impl IndexEngine {
                 return None;
             }
             let drive = vol.drive;
+            let excl_dirs = if has_excludes {
+                vol.build_excluded_dir_set(&excludes_guard)
+            } else {
+                Default::default()
+            };
+            let is_excluded = |entry: &FileEntry, name: &str| -> bool {
+                has_excludes
+                    && (excl_dirs.contains(&entry.parent_frn)
+                        || (entry.is_dir() && excl_dirs.contains(&entry.frn))
+                        || name_matches_any_exclude(name, &excludes_guard))
+            };
             let (vol_count, mut vol_top) = if let Some(needle) = simple_needle {
                 // Dedicated hoisted SIMD fast-path for ~85% of interactive queries:
                 // zero enum dispatch, zero `str::is_ascii()` scan (1-cycle flag bit),
@@ -1754,6 +1873,9 @@ impl IndexEngine {
                             continue;
                         }
                         let name = vol.name_of(entry);
+                        if is_excluded(entry, name) {
+                            continue;
+                        }
                         let rank = if entry.is_ascii() {
                             if let Some(pos) = find_ascii_case_insensitive_parts(
                                 name.as_bytes(),
@@ -1809,6 +1931,9 @@ impl IndexEngine {
                                         continue;
                                     }
                                     let name = vol.name_of(entry);
+                                    if is_excluded(entry, name) {
+                                        continue;
+                                    }
                                     let rank = if entry.is_ascii() {
                                         if let Some(pos) = find_ascii_case_insensitive_parts(
                                             name.as_bytes(),
@@ -1884,6 +2009,9 @@ impl IndexEngine {
                         continue;
                     }
                     let name = vol.name_of(entry);
+                    if is_excluded(entry, name) {
+                        continue;
+                    }
                     if let Some(rank) = query.match_rank(vol, idx as u32, entry, name, &exts_guard) {
                         count += 1;
                         local.push((rank, entry.name_len, drive, idx as u32));
@@ -1907,6 +2035,9 @@ impl IndexEngine {
                                 }
                                 let idx = (base_idx + offset) as u32;
                                 let name = vol.name_of(entry);
+                                if is_excluded(entry, name) {
+                                    continue;
+                                }
                                 if let Some(rank) =
                                     query.match_rank(vol, idx, entry, name, &exts_guard)
                                 {
@@ -1954,6 +2085,72 @@ impl IndexEngine {
             if prune_threshold > 0 && candidates.len() >= prune_threshold {
                 candidates.select_nth_unstable_by_key(max_ranked, |&(r, len, _, _)| (r, len));
                 candidates.truncate(max_ranked);
+            }
+        }
+
+        // Zero-cost typo-tolerant fallback: runs ONLY when primary search yielded 0 matches.
+        if total_matches == 0 && !is_cancelled() {
+            if let Some(needle) = simple_needle.filter(|n| (3..=24).contains(&n.len())) {
+                let nbytes = needle.as_bytes();
+                let fuzzy_cap = max_ranked.clamp(1, 200);
+                for vol in &volumes {
+                    if is_cancelled() {
+                        return None;
+                    }
+                    let drive = vol.drive;
+                    let excl_dirs = if has_excludes {
+                        vol.build_excluded_dir_set(&excludes_guard)
+                    } else {
+                        Default::default()
+                    };
+                    let mut matched: Vec<(u8, u16, char, u32)> = vol
+                        .entries
+                        .par_chunks(4096)
+                        .enumerate()
+                        .fold(
+                            || (Vec::<(u8, u16, char, u32)>::new(), String::with_capacity(128)),
+                            |(mut local, mut scratch), (chunk_idx, chunk)| {
+                                if is_cancelled() {
+                                    return (local, scratch);
+                                }
+                                let base_idx = chunk_idx * 4096;
+                                for (offset, entry) in chunk.iter().enumerate() {
+                                    if entry.is_deleted() {
+                                        continue;
+                                    }
+                                    let name = vol.name_of(entry);
+                                    if has_excludes
+                                        && (excl_dirs.contains(&entry.parent_frn)
+                                            || (entry.is_dir() && excl_dirs.contains(&entry.frn))
+                                            || name_matches_any_exclude(name, &excludes_guard))
+                                    {
+                                        continue;
+                                    }
+                                    let hit = if entry.is_ascii() {
+                                        matches_typo_fuzzy(name.as_bytes(), nbytes)
+                                    } else {
+                                        normalize_needle_into(name, false, false, &mut scratch);
+                                        matches_typo_fuzzy(scratch.as_bytes(), nbytes)
+                                    };
+                                    if hit {
+                                        local.push((4, entry.name_len, drive, (base_idx + offset) as u32));
+                                    }
+                                }
+                                (local, scratch)
+                            },
+                        )
+                        .map(|(v, _)| v)
+                        .reduce(Vec::new, |mut a, mut b| {
+                            a.append(&mut b);
+                            a
+                        });
+                    total_matches += matched.len();
+                    candidates.append(&mut matched);
+                    if candidates.len() > fuzzy_cap * 2 {
+                        candidates.select_nth_unstable_by_key(fuzzy_cap, |&(r, len, _, _)| (r, len));
+                        candidates.truncate(fuzzy_cap);
+                    }
+                }
             }
         }
 
@@ -2348,5 +2545,27 @@ mod tests {
         let bct = engine.search("bct12", 20);
         assert_eq!(bct.results.len(), 1);
         assert_eq!(bct.results[0].name, "Báo cáo tháng 12.pdf");
+    }
+
+    #[test]
+    fn test_core_exclude_patterns_and_typo_fuzzy_fallback() {
+        let engine = IndexEngine::new();
+        engine.add_or_update('C', 10, NTFS_ROOT_FRN, "project", true).unwrap();
+        engine.add_or_update('C', 11, 10, "node_modules", true).unwrap();
+        engine.add_or_update('C', 12, 11, "pkg", true).unwrap();
+        engine.add_or_update('C', 13, 12, "report.js", false).unwrap();
+        engine.add_or_update('C', 14, 10, "report.pdf", false).unwrap();
+        engine.add_or_update('C', 15, 10, "docs_guide.md", false).unwrap();
+
+        engine.set_exclude_patterns(vec!["node_modules".to_owned()]);
+        let r = engine.search("report", 20);
+        assert_eq!(r.total_matches, 1);
+        assert_eq!(r.results[0].name, "report.pdf");
+
+        // Typo fallback activates when primary search returns 0 matches (`reprot` -> `report.pdf`, `dosc` -> `docs_guide.md`)
+        let typo1 = engine.search_indices("reprot", SearchOptions::default(), 20);
+        assert_eq!(typo1.total_matches, 1);
+        let typo2 = engine.search_indices("dosc", SearchOptions::default(), 20);
+        assert_eq!(typo2.total_matches, 1);
     }
 }

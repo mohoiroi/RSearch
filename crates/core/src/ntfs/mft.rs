@@ -8,8 +8,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows_sys::Win32::System::Ioctl::{
-    FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, MFT_ENUM_DATA_V0, USN_JOURNAL_DATA_V0,
-    USN_RECORD_V2,
+    CREATE_USN_JOURNAL_DATA, FSCTL_CREATE_USN_JOURNAL, FSCTL_ENUM_USN_DATA,
+    FSCTL_QUERY_USN_JOURNAL, MFT_ENUM_DATA_V0, USN_JOURNAL_DATA_V0, USN_RECORD_V2, USN_RECORD_V3,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -24,8 +24,9 @@ pub const NTFS_ROOT_FRN: u64 = 5;
 /// Fixed-size buffer length in `u64` units: 8192 * 8 = 65,536 bytes (64 KiB), 8-byte aligned.
 const ENUM_BUFFER_U64_LEN: usize = (64 * 1024) / mem::size_of::<u64>();
 
-/// Byte offset of `FileName` inside `USN_RECORD_V2`.
+/// Byte offset of `FileName` inside `USN_RECORD_V2` and `USN_RECORD_V3`.
 const USN_V2_FILENAME_MIN_OFFSET: usize = 60;
+const USN_V3_FILENAME_MIN_OFFSET: usize = 76;
 
 /// Normalizes a raw 64-bit NTFS File Reference Number by keeping only the lower 48 bits.
 #[inline]
@@ -141,9 +142,47 @@ pub fn query_usn_journal(volume: &NtfsVolume) -> Result<UsnJournalInfo, NtfsErro
     })
 }
 
+/// Ensures an active USN Journal exists on `volume`, creating a default 32 MiB journal if inactive.
+pub fn ensure_usn_journal(volume: &NtfsVolume) -> Result<UsnJournalInfo, NtfsError> {
+    match query_usn_journal(volume) {
+        Ok(info) => Ok(info),
+        Err(NtfsError::JournalNotActive { .. }) => {
+            let create_data = CREATE_USN_JOURNAL_DATA {
+                MaximumSize: 32 * 1024 * 1024,
+                AllocationDelta: 4 * 1024 * 1024,
+            };
+            let mut bytes_returned: u32 = 0;
+            // SAFETY: `volume.handle()` is a valid open volume handle; `create_data` is a valid
+            // `CREATE_USN_JOURNAL_DATA` input struct; null output buffer is valid for `FSCTL_CREATE_USN_JOURNAL`.
+            let ok = unsafe {
+                DeviceIoControl(
+                    volume.handle(),
+                    FSCTL_CREATE_USN_JOURNAL,
+                    ptr::addr_of!(create_data).cast::<c_void>(),
+                    mem::size_of::<CREATE_USN_JOURNAL_DATA>() as u32,
+                    ptr::null_mut(),
+                    0,
+                    &mut bytes_returned,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                // SAFETY: `GetLastError` reads thread-local Win32 error state.
+                let code = unsafe { GetLastError() };
+                return Err(NtfsError::Win32 {
+                    operation: "DeviceIoControl(FSCTL_CREATE_USN_JOURNAL)",
+                    code,
+                });
+            }
+            query_usn_journal(volume)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Scans the entire MFT of `volume` using `FSCTL_QUERY_USN_JOURNAL` and `FSCTL_ENUM_USN_DATA`.
 pub fn scan_mft(volume: &NtfsVolume) -> Result<MftScanResult, NtfsError> {
-    let journal = query_usn_journal(volume)?;
+    let journal = ensure_usn_journal(volume)?;
 
     let mut enum_data = MFT_ENUM_DATA_V0 {
         StartFileReferenceNumber: 0,
@@ -262,62 +301,96 @@ fn parse_usn_buffer_with_scratch(
             break;
         }
 
-        if record.MajorVersion == 2 {
+        let parsed_fields: Option<(u64, u64, u32, usize, usize)> = if record.MajorVersion == 2 {
             let name_offset = record.FileNameOffset as usize;
             let name_byte_len = record.FileNameLength as usize;
-
-            let valid_name_bounds = name_byte_len % 2 == 0
+            let valid = name_byte_len % 2 == 0
                 && name_offset >= USN_V2_FILENAME_MIN_OFFSET
                 && name_offset
                     .checked_add(name_byte_len)
                     .is_some_and(|end| end <= record_len);
+            valid.then_some((
+                normalize_frn(record.FileReferenceNumber),
+                normalize_frn(record.ParentFileReferenceNumber),
+                record.FileAttributes,
+                name_offset,
+                name_byte_len,
+            ))
+        } else if record.MajorVersion == 3 && record_len >= mem::size_of::<USN_RECORD_V3>() {
+            // SAFETY: `record_end <= data.len()` and `record_len >= size_of::<USN_RECORD_V3>()`.
+            let rec3 =
+                unsafe { ptr::read_unaligned(data.as_ptr().add(offset).cast::<USN_RECORD_V3>()) };
+            let name_offset = rec3.FileNameOffset as usize;
+            let name_byte_len = rec3.FileNameLength as usize;
+            let valid = name_byte_len % 2 == 0
+                && name_offset >= USN_V3_FILENAME_MIN_OFFSET
+                && name_offset
+                    .checked_add(name_byte_len)
+                    .is_some_and(|end| end <= record_len);
+            if valid {
+                let frn = normalize_frn(u64::from_le_bytes(
+                    rec3.FileReferenceNumber.Identifier[0..8]
+                        .try_into()
+                        .unwrap_or([0; 8]),
+                ));
+                let parent_frn = normalize_frn(u64::from_le_bytes(
+                    rec3.ParentFileReferenceNumber.Identifier[0..8]
+                        .try_into()
+                        .unwrap_or([0; 8]),
+                ));
+                Some((frn, parent_frn, rec3.FileAttributes, name_offset, name_byte_len))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-            if valid_name_bounds {
-                let name_start = offset + name_offset;
-                let name_bytes = &data[name_start..name_start + name_byte_len];
+        if let Some((frn, parent_frn, file_attrs, name_offset, name_byte_len)) = parsed_fields {
+            let name_start = offset + name_offset;
+            let name_bytes = &data[name_start..name_start + name_byte_len];
 
-                utf16_scratch.clear();
-                utf16_scratch.extend(
-                    name_bytes
-                        .chunks_exact(2)
-                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
-                );
+            utf16_scratch.clear();
+            utf16_scratch.extend(
+                name_bytes
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+            );
 
-                let arena_start = name_arena.len();
-                let mut utf8_buf = [0u8; 4];
-                let mut non_ascii = false;
-                for decoded in char::decode_utf16(utf16_scratch.iter().copied()) {
-                    let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
-                    if !ch.is_ascii() {
-                        non_ascii = true;
-                    }
-                    name_arena.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
+            let arena_start = name_arena.len();
+            let mut utf8_buf = [0u8; 4];
+            let mut non_ascii = false;
+            for decoded in char::decode_utf16(utf16_scratch.iter().copied()) {
+                let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+                if !ch.is_ascii() {
+                    non_ascii = true;
                 }
-                let utf8_len = name_arena.len() - arena_start;
+                name_arena.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
+            }
+            let utf8_len = name_arena.len() - arena_start;
 
-                let name_offset_u32 =
-                    u32::try_from(arena_start).map_err(|_| NtfsError::ArenaOverflow)?;
-                if let Ok(name_len_u16) = u16::try_from(utf8_len) {
-                    let mut flags = if (record.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                        EntryFlags::DIRECTORY
-                    } else {
-                        EntryFlags::NONE
-                    };
-                    if non_ascii {
-                        flags |= EntryFlags::NON_ASCII;
-                    }
-
-                    nodes.push(MftNode {
-                        frn: normalize_frn(record.FileReferenceNumber),
-                        parent_frn: normalize_frn(record.ParentFileReferenceNumber),
-                        name_offset: name_offset_u32,
-                        name_len: name_len_u16,
-                        flags,
-                    });
-                    parsed += 1;
+            let name_offset_u32 =
+                u32::try_from(arena_start).map_err(|_| NtfsError::ArenaOverflow)?;
+            if let Ok(name_len_u16) = u16::try_from(utf8_len) {
+                let mut flags = if (file_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    EntryFlags::DIRECTORY
                 } else {
-                    name_arena.truncate(arena_start);
+                    EntryFlags::NONE
+                };
+                if non_ascii {
+                    flags |= EntryFlags::NON_ASCII;
                 }
+
+                nodes.push(MftNode {
+                    frn,
+                    parent_frn,
+                    name_offset: name_offset_u32,
+                    name_len: name_len_u16,
+                    flags,
+                });
+                parsed += 1;
+            } else {
+                name_arena.truncate(arena_start);
             }
         }
 

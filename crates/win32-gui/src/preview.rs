@@ -1,21 +1,25 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::mem;
 use std::ptr;
 use std::sync::OnceLock;
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, DrawTextW, FillRect,
     GetDC, GetObjectW, LineTo, MoveToEx, ReleaseDC, SelectObject, SetBkMode, SetStretchBltMode,
     SetTextColor, StretchBlt, BITMAP, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
     DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HALFTONE, HBITMAP, HDC, SRCCOPY, TRANSPARENT,
 };
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows_sys::Win32::UI::WindowsAndMessaging::{CopyImage, IMAGE_BITMAP, LR_CREATEDIBSECTION};
 
 use crate::i18n::{is_en, tr};
 use crate::layout::{scale_px, BoxRect};
@@ -144,6 +148,38 @@ fn gdiplus() -> Option<&'static GdiPlusApi> {
         .as_ref()
 }
 
+/// Copies a previewed `PreviewBitmap` directly onto the Windows Clipboard (`CF_BITMAP`).
+pub fn copy_preview_image_to_clipboard(hwnd: HWND, bmp: &PreviewBitmap) -> bool {
+    const CF_BITMAP: u32 = 2;
+    if bmp.hbitmap.is_null() {
+        return false;
+    }
+    // SAFETY: Cloning `HBITMAP` via `CopyImage` so the clipboard takes exclusive ownership of the copy.
+    unsafe {
+        let cloned = CopyImage(
+            bmp.hbitmap as HANDLE,
+            IMAGE_BITMAP,
+            0,
+            0,
+            LR_CREATEDIBSECTION,
+        );
+        if cloned.is_null() {
+            return false;
+        }
+        if OpenClipboard(hwnd) == 0 {
+            DeleteObject(cloned);
+            return false;
+        }
+        EmptyClipboard();
+        let ok = !SetClipboardData(CF_BITMAP, cloned).is_null();
+        CloseClipboard();
+        if !ok {
+            DeleteObject(cloned);
+        }
+        ok
+    }
+}
+
 /// Owned GDI bitmap handle for cached image thumbnail preview (auto-freed on drop).
 pub struct PreviewBitmap {
     pub hbitmap: HBITMAP,
@@ -228,6 +264,8 @@ impl PreviewData {
             .filter(|t| !t.is_empty());
         let (snippet, match_line) = if is_dir {
             (read_folder_snippet(&full_path), None)
+        } else if image.is_none() && is_zip_previewable(&name) {
+            (read_zip_snippet(&full_path), None)
         } else if image.is_none() && is_text_previewable(&name) {
             match read_text_snippet(&full_path, active_term.as_deref()) {
                 Some((s, ln)) => (Some(s), ln),
@@ -255,6 +293,79 @@ impl PreviewData {
             image,
         }
     }
+}
+
+fn is_zip_previewable(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("jar"))
+}
+
+/// Pure-Rust ZIP Central Directory listing (zero extra crates, O(1) seek from EOF even on GB archives).
+fn read_zip_snippet(path: &str) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 22 {
+        return None;
+    }
+    let tail_len = file_len.min(65_557) as usize;
+    file.seek(SeekFrom::Start(file_len - tail_len as u64)).ok()?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail).ok()?;
+
+    // Locate End of Central Directory signature `PK\x05\x06` scanning backwards.
+    let eocd_pos = (0..=tail_len.saturating_sub(22))
+        .rev()
+        .find(|&i| &tail[i..i + 4] == b"PK\x05\x06")?;
+    let total_entries = u16::from_le_bytes([tail[eocd_pos + 10], tail[eocd_pos + 11]]) as usize;
+    let cd_size = u32::from_le_bytes(tail[eocd_pos + 12..eocd_pos + 16].try_into().ok()?) as usize;
+    let cd_offset = u32::from_le_bytes(tail[eocd_pos + 16..eocd_pos + 20].try_into().ok()?) as u64;
+
+    if cd_offset >= file_len {
+        return None;
+    }
+    let read_cap = cd_size.min(64 * 1024);
+    file.seek(SeekFrom::Start(cd_offset)).ok()?;
+    let mut cd = vec![0u8; read_cap];
+    let n = file.read(&mut cd).ok()?;
+    cd.truncate(n);
+
+    let mut out = if is_en() {
+        format!("ZIP Archive ({total_entries} entries):\n")
+    } else {
+        format!("Kho nén ZIP ({total_entries} mục):\n")
+    };
+    const MAX_SHOWN: usize = 20;
+    let mut pos = 0usize;
+    let mut shown = 0usize;
+    while pos + 46 <= cd.len() && shown < MAX_SHOWN {
+        if &cd[pos..pos + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let uncomp_size = u32::from_le_bytes(cd[pos + 24..pos + 28].try_into().ok()?) as u64;
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let next = pos + 46 + name_len + extra_len + comment_len;
+        if pos + 46 + name_len > cd.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&cd[pos + 46..pos + 46 + name_len]);
+        if name.ends_with('/') {
+            out.push_str(&format!("▸ [{name}]\n"));
+        } else if uncomp_size >= 1024 * 1024 {
+            out.push_str(&format!("  {name} ({:.1} MB)\n", uncomp_size as f64 / 1_048_576.0));
+        } else if uncomp_size >= 1024 {
+            out.push_str(&format!("  {name} ({} KB)\n", uncomp_size / 1024));
+        } else {
+            out.push_str(&format!("  {name} ({uncomp_size} B)\n"));
+        }
+        shown += 1;
+        pos = next;
+    }
+    if total_entries > shown {
+        out.push_str(&format!("  … (+{} more)", total_entries - shown));
+    }
+    Some(out)
 }
 
 fn read_folder_snippet(path: &str) -> Option<String> {
@@ -963,22 +1074,53 @@ pub fn draw_preview_pane(
                         ly += line_h;
                     }
                 } else {
-                    let mut text_rc = RECT {
-                        left: text_l,
-                        top: top_y,
-                        right: text_r,
-                        bottom: text_b,
-                    };
                     SelectObject(hdc, theme.font_mono);
-                    SetTextColor(hdc, theme.col_text_secondary);
-                    let sw = to_wide_null(snippet);
-                    DrawTextW(
-                        hdc,
-                        sw.as_ptr(),
-                        (sw.len().saturating_sub(1)) as i32,
-                        &mut text_rc,
-                        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
-                    );
+                    let line_h = scale_px(16, dpi).max(12);
+                    let mut ly = top_y;
+                    for line in snippet.lines() {
+                        if ly + line_h > text_b {
+                            break;
+                        }
+                        let trimmed = line.trim_start();
+                        let line_col = if trimmed.starts_with("//")
+                            || trimmed.starts_with('#')
+                            || trimmed.starts_with("--")
+                            || trimmed.starts_with("/*")
+                            || trimmed.starts_with('*')
+                        {
+                            theme.col_text_muted
+                        } else if trimmed.starts_with("pub ")
+                            || trimmed.starts_with("fn ")
+                            || trimmed.starts_with("struct ")
+                            || trimmed.starts_with("enum ")
+                            || trimmed.starts_with("impl ")
+                            || trimmed.starts_with("def ")
+                            || trimmed.starts_with("class ")
+                            || trimmed.starts_with("function ")
+                            || trimmed.starts_with("export ")
+                            || trimmed.starts_with("▸ [")
+                        {
+                            theme.accent_color
+                        } else {
+                            theme.col_text_secondary
+                        };
+                        let mut lrc = RECT {
+                            left: text_l,
+                            top: ly,
+                            right: text_r,
+                            bottom: ly + line_h,
+                        };
+                        SetTextColor(hdc, line_col);
+                        let lw = to_wide_null(line);
+                        DrawTextW(
+                            hdc,
+                            lw.as_ptr(),
+                            (lw.len().saturating_sub(1)) as i32,
+                            &mut lrc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                        ly += line_h;
+                    }
                 }
             } else {
                 let mut hint_rc = RECT {

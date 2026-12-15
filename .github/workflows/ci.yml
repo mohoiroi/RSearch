@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo Check (Workspace)
+        run: cargo check --workspace
+
+      - name: Cargo Test (Workspace)
+        run: cargo test --workspace
+
+      - name: Build Release & Generate SHA256SUMS
+        shell: pwsh
+        run: |
+          cargo build --release -p rsearch-native
+          $exeHash = (Get-FileHash -Path target\release\RSearch.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$exeHash  RSearch.exe" | Set-Content -Path target\release\SHA256SUMS.txt -Encoding ASCII
+          Get-Content target\release\SHA256SUMS.txt

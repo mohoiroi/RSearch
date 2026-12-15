@@ -67,9 +67,16 @@ RSearch — Tìm kiếm file NTFS & Launcher siêu tốc cho Windows 11
 - Quản lý dịch vụ nền RSearchService: mở Tùy chọn (Ctrl + P) -> tab "Dịch vụ & Kính mờ"
 '@ | Set-Content -Path (Join-Path $distDir 'README.txt') -Encoding UTF8
 
-Write-Host '[3/3] Creating dist\RSearch-win64.zip...' -ForegroundColor Cyan
+Write-Host '[3/4] Creating dist\RSearch-win64.zip...' -ForegroundColor Cyan
 if (Test-Path $zipPath) { Remove-Item -Path $zipPath -Force }
 Compress-Archive -Path (Join-Path $distDir '*') -DestinationPath $zipPath -CompressionLevel Optimal
 
+Write-Host '[4/4] Generating dist\SHA256SUMS.txt...' -ForegroundColor Cyan
+$exeHash = (Get-FileHash -Path (Join-Path $distDir 'RSearch.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+$zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$sumsPath = Join-Path $root 'dist\SHA256SUMS.txt'
+@("$exeHash  RSearch.exe", "$zipHash  RSearch-win64.zip") | Set-Content -Path $sumsPath -Encoding ASCII
+
 $sizeMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
 Write-Host "Done! Portable package: $zipPath ($sizeMb MB)" -ForegroundColor Green
+Write-Host "SHA-256 manifest: $sumsPath" -ForegroundColor Green

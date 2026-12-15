@@ -3362,11 +3362,12 @@ unsafe extern "system" fn options_wnd_proc(
                                     format!("Đang tải {}...", info.tag_name)
                                 };
                                 let slot = Arc::clone(&state.pending_upd_apply);
+                                let sha_url = info.sha256_url.clone();
                                 let hwnd_raw = hwnd as usize;
                                 let _ = thread::Builder::new()
                                     .name("rsearch-upd-apply".to_owned())
                                     .spawn(move || {
-                                        let res = download_and_install_update(&exe_url);
+                                        let res = download_and_install_update(&exe_url, sha_url.as_deref());
                                         *slot.lock() = Some(res);
                                         // SAFETY: Posting completion notification back to modal dialog HWND.
                                         unsafe {

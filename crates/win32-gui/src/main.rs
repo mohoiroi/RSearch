@@ -8,17 +8,18 @@ mod launcher;
 mod layout;
 mod menu;
 mod preview;
+mod search_worker;
 mod service;
 mod settings;
 mod shell;
 mod theme;
+mod tray;
 mod updater;
 
 use std::borrow::Cow;
 use std::env;
 use std::ffi::c_void;
 use std::mem;
-use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,11 +27,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fastfind_core::{
-    file_matches_content, fold_diacritics, is_strict_refinement, list_ntfs_drives,
-    parse_content_filters, parse_metadata_filters, scan_mft, spawn_volume_watcher, FilterCategory,
-    IndexEngine, IndexMatch, NtfsError, NtfsVolume, SearchOptions, VolumeIndex, WatcherHandle,
+    list_ntfs_drives, scan_mft, spawn_volume_watcher, FilterCategory, IndexEngine, IndexMatch,
+    NtfsError, NtfsVolume, SearchOptions, VolumeIndex, WatcherHandle,
 };
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
@@ -39,49 +39,39 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW, GetTextExtentPoint32W,
-    IntersectClipRect, InvalidateRect, MonitorFromPoint, RestoreDC, RoundRect, SaveDC,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    DeleteObject, DrawTextW, EndPaint, FillRect, GetTextExtentPoint32W, IntersectClipRect,
+    InvalidateRect, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-    UnregisterHotKey, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
-    VK_F2, VK_F3, VK_F5, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
-};
-use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2, VK_F3, VK_F5, VK_MENU,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
-    KillTimer, LoadCursorW, LoadIconW, LoadImageW, MoveWindow, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, CS_DBLCLKS, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW,
-    EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HMENU, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LWA_ALPHA, MINMAXINFO, MSG,
-    MSGFLT_ALLOW, PM_REMOVE, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN,
-    SM_CYSMICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DEVICECHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_PASTE,
-    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WM_UNICHAR, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer, LoadCursorW, MoveWindow,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_DROPSHADOW, CS_HREDRAW,
+    CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HMENU, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, IDC_SIZEWE, LWA_ALPHA, MINMAXINFO, MSG, PM_REMOVE, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::dialogs::{show_options_dialog, show_rename_dialog};
@@ -93,7 +83,11 @@ use crate::launcher::{
 };
 use crate::layout::{compute_flow_layout, scale_px, BoxRect, LayoutFlags, UiLayout};
 use crate::menu::{show_fluent_menu, FluentMenuItem};
-use crate::preview::{draw_preview_pane, PreviewData};
+use crate::preview::{copy_preview_image_to_clipboard, draw_preview_pane, PreviewData};
+use crate::search_worker::{
+    extract_content_term, extract_highlight_terms, find_highlight_ranges, AsyncSearchResult,
+    SearchRequest, SearchWorker,
+};
 use crate::settings::{
     apply_explorer_context_menu, apply_start_with_windows, AppSettings, ONE_CLICK_APP,
     ONE_CLICK_FILE, ONE_CLICK_FOLDER, ONE_CLICK_SETTING, ONE_CLICK_WEB_CALC,
@@ -102,6 +96,11 @@ use crate::theme::{
     apply_dwm_flow_chrome, draw_divider, draw_drive_selector, draw_match_badge, draw_status_bar,
     draw_underline_tab, enable_app_dark_mode, enable_per_monitor_dpi, resolve_is_light,
     to_win_rect, ThemeResources,
+};
+use crate::tray::{
+    active_cursor_monitor_work_area, add_tray_icon, allow_uipi_ime_messages, extract_folder_arg,
+    format_count, format_folder_scope_query, index_cache_path, is_key_down, load_app_icon,
+    point_in_rect, register_app_hotkey, remove_tray_icon,
 };
 
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -165,9 +164,6 @@ const IDM_SEARCH_BOOKMARK_ADD: usize = 3355;
 const IDM_SEARCH_BOOKMARK_BASE: usize = 3390;
 const IDM_TOOLS_OPTIONS: usize = 3405;
 
-const MAX_VIRTUAL_RESULTS: usize = 2_500;
-const MAX_LAZY_META_FILTER: usize = 12_000;
-
 const CATEGORIES: [(&str, &str, FilterCategory); 8] = [
     ("Tất cả", "All", FilterCategory::All),
     ("Thư mục", "Folders", FilterCategory::Folder),
@@ -196,368 +192,6 @@ enum HoverTarget {
     Row(usize),
     Scrollbar,
     PreviewSplitter,
-}
-
-struct AsyncSearchResult {
-    gen_id: u64,
-    matches: Vec<IndexMatch>,
-    total_matches: usize,
-    elapsed_ms: f64,
-}
-
-struct SearchRequest {
-    gen_id: u64,
-    query: String,
-    options: SearchOptions,
-    excludes: Vec<String>,
-}
-
-struct SearchWorkerState {
-    next_req: Option<SearchRequest>,
-    clear_cache: bool,
-    stop: bool,
-}
-
-/// Persistent background search thread parked on a `Condvar` (0% idle CPU, ~10 µs wakeup).
-/// Eliminates per-keystroke OS thread creation and caches exact results for < 0.05 ms prefix narrowing.
-struct SearchWorker {
-    shared: Arc<(Mutex<SearchWorkerState>, Condvar)>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl SearchWorker {
-    fn spawn(
-        engine: Arc<IndexEngine>,
-        search_gen: Arc<AtomicU64>,
-        pending_search: Arc<Mutex<Option<AsyncSearchResult>>>,
-        hwnd_raw: usize,
-    ) -> Self {
-        let shared = Arc::new((
-            Mutex::new(SearchWorkerState {
-                next_req: None,
-                clear_cache: false,
-                stop: false,
-            }),
-            Condvar::new(),
-        ));
-        let shared_bg = Arc::clone(&shared);
-
-        let handle = thread::Builder::new()
-            .name("rsearch-search-worker".to_owned())
-            .spawn(move || {
-                // SAFETY: Lowering only this background search worker thread's priority so
-                // foreground apps/video/games stay smooth while keeping 100% speed when idle.
-                unsafe {
-                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
-                struct NarrowCache {
-                    query: String,
-                    options: SearchOptions,
-                    epoch: u64,
-                    total_matches: usize,
-                    matches: Vec<IndexMatch>,
-                }
-                // 4-slot recent cache: instant 0.00 ms hits on Backspace/typo fix + 0.03 ms prefix narrowing.
-                let mut cache: Vec<NarrowCache> = Vec::with_capacity(4);
-
-                loop {
-                    let req = {
-                        let (lock, cv) = &*shared_bg;
-                        let mut st = lock.lock();
-                        loop {
-                            if st.clear_cache {
-                                st.clear_cache = false;
-                                cache.clear();
-                                cache.shrink_to_fit();
-                            }
-                            if st.stop {
-                                return;
-                            }
-                            if let Some(r) = st.next_req.take() {
-                                break r;
-                            }
-                            cv.wait(&mut st);
-                        }
-                    };
-
-                    if search_gen.load(Ordering::SeqCst) != req.gen_id {
-                        continue;
-                    }
-
-                    let start = Instant::now();
-                    let content_filters = parse_content_filters(&req.query);
-                    let has_content = !content_filters.is_empty();
-                    let search_cap = if has_content {
-                        20_000
-                    } else {
-                        MAX_VIRTUAL_RESULTS
-                    };
-
-                    let cur_epoch = engine.mutation_epoch();
-                    let cached_resp = if !has_content {
-                        // 1. Exact hit (e.g. Backspace after typo -> 0.00 ms)
-                        if let Some(hit) = cache.iter().rev().find(|c| {
-                            c.epoch == cur_epoch
-                                && c.options == req.options
-                                && c.query == req.query
-                        }) {
-                            Some(fastfind_core::RawSearchResponse {
-                                total_matches: hit.total_matches,
-                                matches: hit.matches.clone(),
-                            })
-                        } else {
-                            // 2. Narrowest exact prefix match -> ~0.03 ms refinement
-                            cache
-                                .iter()
-                                .filter(|c| {
-                                    c.epoch == cur_epoch
-                                        && c.options == req.options
-                                        && c.total_matches == c.matches.len()
-                                        && is_strict_refinement(&c.query, &req.query)
-                                })
-                                .min_by_key(|c| c.matches.len())
-                                .map(|c| {
-                                    engine.narrow_indices(
-                                        &c.matches,
-                                        &req.query,
-                                        req.options,
-                                        search_cap,
-                                    )
-                                })
-                        }
-                    } else {
-                        None
-                    };
-
-                    let mut resp = match cached_resp {
-                        Some(r) => r,
-                        None => {
-                            let Some(r) = engine.search_indices_cancellable(
-                                &req.query,
-                                req.options,
-                                search_cap,
-                                Some((&search_gen, req.gen_id)),
-                            ) else {
-                                continue;
-                            };
-                            r
-                        }
-                    };
-
-                    // Store up to 4 recent raw results (bounded ≤ 2,500 handles each; cleared on hide).
-                    if !has_content && resp.matches.len() <= MAX_VIRTUAL_RESULTS {
-                        cache.retain(|c| !(c.query == req.query && c.options == req.options));
-                        if cache.len() >= 4 {
-                            cache.remove(0);
-                        }
-                        cache.push(NarrowCache {
-                            query: req.query.clone(),
-                            options: req.options,
-                            epoch: cur_epoch,
-                            total_matches: resp.total_matches,
-                            matches: resp.matches.clone(),
-                        });
-                    }
-
-                    if !req.excludes.is_empty() {
-                        resp.matches.retain(|m| {
-                            engine.resolve_path(m.drive, m.entry_idx).is_some_and(|p| {
-                                let lower = p.to_lowercase();
-                                !req.excludes.iter().any(|ex| lower.contains(ex))
-                            })
-                        });
-                        resp.total_matches = resp.matches.len();
-                    }
-
-                    let (size_filters, date_filters) =
-                        parse_metadata_filters(&req.query, shell::local_today());
-                    if !size_filters.is_empty() || !date_filters.is_empty() || has_content {
-                        let scan_cap = if has_content {
-                            20_000
-                        } else {
-                            MAX_LAZY_META_FILTER
-                        };
-                        if resp.matches.len() > scan_cap {
-                            resp.matches.truncate(scan_cap);
-                        }
-                        let explicit_path = req.query.to_ascii_lowercase().contains("path:");
-                        let found_count = std::sync::atomic::AtomicUsize::new(0);
-                        let threads = thread::available_parallelism()
-                            .map(|n| n.get().clamp(2, 4))
-                            .unwrap_or(4);
-                        let chunk_size = (resp.matches.len() / threads).max(32);
-                        let filtered: Vec<IndexMatch> = thread::scope(|scope| {
-                            let handles: Vec<_> = resp
-                                .matches
-                                .chunks(chunk_size)
-                                .map(|chunk| {
-                                    let eng = &engine;
-                                    let sf = &size_filters;
-                                    let df = &date_filters;
-                                    let cf = &content_filters;
-                                    let sgen = &search_gen;
-                                    let fcnt = &found_count;
-                                    let gid = req.gen_id;
-                                    scope.spawn(move || {
-                                        let mut local = Vec::new();
-                                        for &m in chunk {
-                                            if sgen.load(Ordering::Relaxed) != gid {
-                                                break;
-                                            }
-                                            if has_content && fcnt.load(Ordering::Relaxed) >= 200 {
-                                                break;
-                                            }
-                                            if let Some((_, is_dir, full_path)) =
-                                                eng.resolve_display_row(m.drive, m.entry_idx)
-                                            {
-                                                if has_content && !explicit_path {
-                                                    let lp = full_path.to_ascii_lowercase();
-                                                    if lp.contains(":\\windows\\")
-                                                        || lp.contains("\\appdata\\")
-                                                        || lp.contains("\\programdata\\")
-                                                        || lp.contains("\\node_modules\\")
-                                                        || lp.contains("\\$recycle.bin\\")
-                                                    {
-                                                        continue;
-                                                    }
-                                                }
-                                                if !sf.is_empty() || !df.is_empty() {
-                                                    let Some((size, _mtime, date)) =
-                                                        shell::query_size_and_mtime(
-                                                            &full_path, is_dir,
-                                                        )
-                                                    else {
-                                                        continue;
-                                                    };
-                                                    if !sf.iter().all(|f| f.matches(size))
-                                                        || !df.iter().all(|f| f.matches(date))
-                                                    {
-                                                        continue;
-                                                    }
-                                                }
-                                                if has_content
-                                                    && (is_dir
-                                                        || !file_matches_content(&full_path, cf))
-                                                {
-                                                    continue;
-                                                }
-                                                if has_content {
-                                                    fcnt.fetch_add(1, Ordering::Relaxed);
-                                                }
-                                                local.push(m);
-                                            }
-                                        }
-                                        local
-                                    })
-                                })
-                                .collect();
-                            let mut out = Vec::new();
-                            for h in handles {
-                                if let Ok(mut part) = h.join() {
-                                    out.append(&mut part);
-                                }
-                            }
-                            out
-                        });
-                        resp.matches = filtered;
-                        resp.total_matches = resp.matches.len();
-                    }
-
-                    // Lazy sorting (`sort:dm`, `sort:size`, `sort:name`) on background worker thread.
-                    if let Some(sort_mode) = parse_sort_mode(&req.query) {
-                        match sort_mode {
-                            SortMode::NameAsc => {
-                                let mut keyed: Vec<(String, IndexMatch)> = resp
-                                    .matches
-                                    .iter()
-                                    .map(|&m| {
-                                        let key = engine
-                                            .resolve_display_row(m.drive, m.entry_idx)
-                                            .map(|(n, _, _)| n.to_lowercase())
-                                            .unwrap_or_default();
-                                        (key, m)
-                                    })
-                                    .collect();
-                                keyed.sort_by(|a, b| a.0.cmp(&b.0));
-                                resp.matches = keyed.into_iter().map(|(_, m)| m).collect();
-                            }
-                            SortMode::DateDesc | SortMode::SizeDesc => {
-                                // Cap disk-metadata sort to top 500 matches for instant responsiveness.
-                                const MAX_META_SORT: usize = 500;
-                                if resp.matches.len() > MAX_META_SORT {
-                                    resp.matches.truncate(MAX_META_SORT);
-                                }
-                                let mut keyed: Vec<(u64, IndexMatch)> = Vec::with_capacity(resp.matches.len());
-                                for &m in &resp.matches {
-                                    if search_gen.load(Ordering::Relaxed) != req.gen_id {
-                                        break;
-                                    }
-                                    let metric = engine
-                                        .resolve_display_row(m.drive, m.entry_idx)
-                                        .and_then(|(_, is_dir, full_path)| {
-                                            shell::query_size_and_mtime(&full_path, is_dir)
-                                        })
-                                        .map(|(sz, mtime, _)| {
-                                            if sort_mode == SortMode::SizeDesc { sz } else { mtime }
-                                        })
-                                        .unwrap_or(0);
-                                    keyed.push((metric, m));
-                                }
-                                if search_gen.load(Ordering::SeqCst) != req.gen_id {
-                                    continue;
-                                }
-                                keyed.sort_by(|a, b| b.0.cmp(&a.0));
-                                resp.matches = keyed.into_iter().map(|(_, m)| m).collect();
-                            }
-                        }
-                    }
-
-                    if search_gen.load(Ordering::SeqCst) != req.gen_id {
-                        continue;
-                    }
-
-                    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-                    *pending_search.lock() = Some(AsyncSearchResult {
-                        gen_id: req.gen_id,
-                        matches: resp.matches,
-                        total_matches: resp.total_matches,
-                        elapsed_ms,
-                    });
-                    // SAFETY: Posting `WM_APP_SEARCH_DONE` to main HWND is thread-safe.
-                    unsafe {
-                        PostMessageW(hwnd_raw as HWND, WM_APP_SEARCH_DONE, 0, 0);
-                    }
-                }
-            })
-            .ok();
-
-        Self { shared, handle }
-    }
-
-    fn submit(&self, req: SearchRequest) {
-        let (lock, cv) = &*self.shared;
-        lock.lock().next_req = Some(req);
-        cv.notify_one();
-    }
-
-    fn clear_cache(&self) {
-        let (lock, cv) = &*self.shared;
-        lock.lock().clear_cache = true;
-        cv.notify_one();
-    }
-
-    fn stop(&mut self) {
-        {
-            let (lock, cv) = &*self.shared;
-            let mut st = lock.lock();
-            st.stop = true;
-            st.next_req = None;
-            cv.notify_one();
-        }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
 }
 
 struct AsyncPreviewResult {
@@ -1395,7 +1029,6 @@ impl AppState {
             gen_id,
             query,
             options: self.options,
-            excludes: self.settings.exclude_patterns(),
         });
     }
 
@@ -1606,17 +1239,19 @@ impl AppState {
             }
             if matches!(action, IDM_FILE_OPEN | IDM_FILE_OPEN_WITH | IDM_FILE_REVEAL) {
                 self.record_current_query();
+                let cur_q = self.get_query_text();
                 let item = self.launcher_items[idx].clone();
                 match item.action {
                     LauncherAction::OpenApp(target) => {
-                        self.frecency.record(FRECENCY_KIND_APP, &target, &item.title);
+                        self.frecency
+                            .record_with_query(FRECENCY_KIND_APP, &target, &item.title, &cur_q);
                         self.frecency.save();
                         shell::open_file(&target);
                         self.hide_to_tray();
                     }
                     LauncherAction::OpenSetting(uri) => {
                         self.frecency
-                            .record(FRECENCY_KIND_SETTING, &uri, &item.title);
+                            .record_with_query(FRECENCY_KIND_SETTING, &uri, &item.title, &cur_q);
                         self.frecency.save();
                         if let Some(args) = uri.strip_prefix("rundll32.exe ") {
                             let _ = std::process::Command::new("rundll32.exe").arg(args).spawn();
@@ -1640,7 +1275,8 @@ impl AppState {
                         self.handle_command_id(IDM_TOOLS_OPTIONS);
                     }
                     LauncherAction::OpenFile(path) => {
-                        self.frecency.record(FRECENCY_KIND_FILE, &path, &item.title);
+                        self.frecency
+                            .record_with_query(FRECENCY_KIND_FILE, &path, &item.title, &cur_q);
                         self.frecency.save();
                         if action == IDM_FILE_REVEAL {
                             shell::reveal_in_explorer(&path);
@@ -1677,7 +1313,9 @@ impl AppState {
             }
             IDM_FILE_OPEN => {
                 self.record_current_query();
-                self.frecency.record(FRECENCY_KIND_FILE, &full_path, &name);
+                let cur_q = self.get_query_text();
+                self.frecency
+                    .record_with_query(FRECENCY_KIND_FILE, &full_path, &name, &cur_q);
                 self.frecency.save();
                 shell::open_file(&full_path);
                 self.hide_to_tray();
@@ -2044,6 +1682,7 @@ impl AppState {
                 }
                 let hotkey_ok = register_app_hotkey(
                     self.hwnd_main,
+                    HOTKEY_ALT_SPACE_ID,
                     self.settings.hotkey_mods,
                     self.settings.hotkey_vk,
                 );
@@ -2158,6 +1797,10 @@ impl AppState {
             self.engine
                 .set_category_extensions(self.settings.to_category_extensions());
         }
+        if excludes_changed {
+            self.engine
+                .set_exclude_patterns(self.settings.exclude_patterns());
+        }
         if save_disk {
             self.settings.save();
         }
@@ -2208,10 +1851,10 @@ impl AppState {
 
     fn sync_tray_visibility(&mut self) {
         if self.settings.show_tray_icon && !self.tray_visible {
-            add_tray_icon(self.hwnd_main, self.hinstance);
+            add_tray_icon(self.hwnd_main, self.hinstance, TRAY_UID, WM_APP_TRAY);
             self.tray_visible = true;
         } else if !self.settings.show_tray_icon && self.tray_visible {
-            remove_tray_icon(self.hwnd_main);
+            remove_tray_icon(self.hwnd_main, TRAY_UID);
             self.tray_visible = false;
         }
     }
@@ -2359,6 +2002,7 @@ impl AppState {
         self.pending_search.lock().take();
         self.pending_preview.lock().take();
         self.search_worker.clear_cache();
+        let _ = self.engine.compact_if_needed();
         self.matches.clear();
         self.matches.shrink_to_fit();
         self.selected_rows.clear();
@@ -3656,6 +3300,15 @@ fn handle_shortcuts(state: &mut AppState, vk: u16) -> bool {
         state.handle_command_id(IDM_VIEW_PREVIEW);
         return true;
     }
+    // Ctrl+Shift+I: Copy previewed image directly to Windows Clipboard.
+    if ctrl && shift && !alt && vk == 0x49 {
+        if let Some(ref bmp) = state.preview_data.as_ref().and_then(|d| d.image.as_ref()) {
+            if copy_preview_image_to_clipboard(state.hwnd_main, bmp) {
+                state.set_toast(tr("Đã sao chép ảnh xem trước vào Clipboard", "Copied preview image to Clipboard"));
+            }
+            return true;
+        }
+    }
     if vk == VK_TAB && !ctrl && !alt {
         return state.autocomplete_path_tab(shift);
     }
@@ -4561,7 +4214,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_DESTROY => {
             if state.tray_visible {
-                remove_tray_icon(hwnd);
+                remove_tray_icon(hwnd, TRAY_UID);
             }
             // SAFETY: Unregister global hotkey and exit message loop.
             unsafe {
@@ -4583,329 +4236,6 @@ unsafe extern "system" fn main_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
     }
-}
-
-fn format_count(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push('.');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn point_in_rect(x: i32, y: i32, r: BoxRect) -> bool {
-    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
-}
-
-fn is_key_down(vk: u16) -> bool {
-    // SAFETY: `GetKeyState` has no memory preconditions.
-    unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
-}
-
-fn load_app_icon(hinstance: HINSTANCE, small: bool) -> *mut c_void {
-    // SAFETY: Loading exact-size embedded icon ID 101.
-    unsafe {
-        let (cx, cy) = if small {
-            (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
-        } else {
-            (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))
-        };
-        let exact = LoadImageW(
-            hinstance,
-            101 as *const u16,
-            IMAGE_ICON,
-            cx,
-            cy,
-            LR_DEFAULTCOLOR | LR_SHARED,
-        );
-        if !exact.is_null() {
-            exact
-        } else {
-            LoadIconW(ptr::null_mut(), IDI_APPLICATION)
-        }
-    }
-}
-
-fn allow_uipi_ime_messages(hwnd: HWND) {
-    const MSGS: [u32; 12] = [
-        WM_KEYDOWN,
-        WM_KEYUP,
-        WM_SYSKEYDOWN,
-        WM_SYSKEYUP,
-        WM_CHAR,
-        WM_UNICHAR,
-        WM_IME_STARTCOMPOSITION,
-        WM_IME_COMPOSITION,
-        WM_IME_ENDCOMPOSITION,
-        WM_IME_CHAR,
-        WM_PASTE,
-        WM_COPYDATA,
-    ];
-    for msg in MSGS {
-        // SAFETY: `hwnd` is a valid window handle.
-        unsafe {
-            ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, ptr::null_mut());
-        }
-    }
-}
-
-fn add_tray_icon(hwnd: HWND, hinstance: HINSTANCE) {
-    // SAFETY: `NOTIFYICONDATAW` is a POD C struct.
-    let mut nid: NOTIFYICONDATAW = unsafe { mem::zeroed() };
-    nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = TRAY_UID;
-    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    nid.uCallbackMessage = WM_APP_TRAY;
-    nid.hIcon = load_app_icon(hinstance, true);
-    let tip = shell::to_wide_null("RSearch (Alt+Space)");
-    let copy_len = tip.len().min(nid.szTip.len());
-    nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
-    // SAFETY: `nid` is initialized with `cbSize`.
-    unsafe {
-        Shell_NotifyIconW(NIM_ADD, &nid);
-    }
-}
-
-fn remove_tray_icon(hwnd: HWND) {
-    // SAFETY: `NOTIFYICONDATAW` is a POD C struct.
-    let mut nid: NOTIFYICONDATAW = unsafe { mem::zeroed() };
-    nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = TRAY_UID;
-    // SAFETY: Removing registered tray icon.
-    unsafe {
-        Shell_NotifyIconW(NIM_DELETE, &nid);
-    }
-}
-
-fn extract_highlight_terms(query: &str, use_regex: bool) -> Vec<String> {
-    if use_regex {
-        return Vec::new();
-    }
-    let mut raw_tokens = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    for ch in query.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            c if c.is_whitespace() && !in_quotes => {
-                if !cur.is_empty() {
-                    raw_tokens.push(mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        raw_tokens.push(cur);
-    }
-    const SKIP: &[&str] = &[
-        "ext:", "folder:", "file:", "audio:", "video:", "pic:", "doc:", "zip:", "exe:", "len:",
-        "regex:", "path:", "case:", "ww:", "diacritics:", "size:", "dm:", "datemodified:",
-        "content:", "sort:", "g:", "gg:", "yt:", "wiki:", "ddg:",
-    ];
-    let mut terms = Vec::new();
-    for tok in raw_tokens {
-        let t = tok.trim();
-        if t.is_empty() || t == "|" || t.starts_with('!') {
-            continue;
-        }
-        let lower = t.to_ascii_lowercase();
-        if SKIP.iter().any(|p| lower.starts_with(p)) {
-            continue;
-        }
-        for part in t.split(['*', '?']) {
-            let clean = part.trim();
-            if !clean.is_empty() && !terms.iter().any(|e: &String| e == clean) {
-                terms.push(clean.to_owned());
-            }
-        }
-    }
-    terms
-}
-
-/// Extracts the first positive `content:<term>` value from a search query for preview jump & highlight.
-fn extract_content_term(query: &str) -> Option<String> {
-    let mut in_quotes = false;
-    let mut cur = String::new();
-    let mut tokens = Vec::new();
-    for ch in query.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            c if c.is_whitespace() && !in_quotes => {
-                if !cur.is_empty() {
-                    tokens.push(std::mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
-    for tok in tokens {
-        let t = tok.trim();
-        if t.starts_with('!') {
-            continue;
-        }
-        if t.len() > 8 && t[..8].eq_ignore_ascii_case("content:") {
-            let val = t[8..].trim().trim_matches('"');
-            if !val.is_empty() {
-                return Some(val.to_owned());
-            }
-        }
-    }
-    None
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SortMode {
-    DateDesc,
-    SizeDesc,
-    NameAsc,
-}
-
-/// Parses optional `sort:dm` / `sort:size` / `sort:name` directive from a query string.
-fn parse_sort_mode(query: &str) -> Option<SortMode> {
-    for tok in query.split_whitespace() {
-        let lower = tok.to_ascii_lowercase();
-        if let Some(arg) = lower.strip_prefix("sort:") {
-            match arg {
-                "dm" | "date" | "newest" | "moi" => return Some(SortMode::DateDesc),
-                "size" | "largest" | "nang" => return Some(SortMode::SizeDesc),
-                "name" | "az" | "ten" => return Some(SortMode::NameAsc),
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-/// Returns `(left, top, width, height)` of the monitor work area containing the mouse cursor.
-fn active_cursor_monitor_work_area() -> (i32, i32, i32, i32) {
-    // SAFETY: Querying cursor screen position and nearest monitor work area (`MONITORINFO`).
-    unsafe {
-        let mut pt: POINT = mem::zeroed();
-        if GetCursorPos(&mut pt) != 0 {
-            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            if !hmon.is_null() {
-                let mut mi: MONITORINFO = mem::zeroed();
-                mi.cbSize = mem::size_of::<MONITORINFO>() as u32;
-                if GetMonitorInfoW(hmon, &mut mi) != 0 {
-                    let w = mi.rcWork;
-                    return (w.left, w.top, (w.right - w.left).max(640), (w.bottom - w.top).max(480));
-                }
-            }
-        }
-        (0, 0, GetSystemMetrics(SM_CXSCREEN).max(640), GetSystemMetrics(SM_CYSCREEN).max(480))
-    }
-}
-
-fn find_highlight_ranges(
-    name: &str,
-    terms: &[String],
-    match_case: bool,
-    match_diacritics: bool,
-) -> Vec<(usize, usize)> {
-    if name.is_empty() || terms.is_empty() {
-        return Vec::new();
-    }
-    let mut folded_chars: Vec<char> = Vec::with_capacity(name.len());
-    let mut byte_spans: Vec<(usize, usize)> = Vec::with_capacity(name.len());
-    for (byte_idx, ch) in name.char_indices() {
-        if !match_diacritics && ('\u{0300}'..='\u{036F}').contains(&ch) {
-            if let Some(last) = byte_spans.last_mut() {
-                last.1 = byte_idx + ch.len_utf8();
-            }
-            continue;
-        }
-        let end_byte = byte_idx + ch.len_utf8();
-        let norm_str = if match_diacritics {
-            if match_case { ch.to_string() } else { ch.to_lowercase().to_string() }
-        } else {
-            let f = fold_diacritics(&ch.to_string());
-            if match_case { f } else { f.to_lowercase() }
-        };
-        for nc in norm_str.chars() {
-            folded_chars.push(nc);
-            byte_spans.push((byte_idx, end_byte));
-        }
-    }
-    let mut raw: Vec<(usize, usize)> = Vec::new();
-    for term in terms {
-        let norm_term = if match_diacritics {
-            if match_case { term.clone() } else { term.to_lowercase() }
-        } else {
-            let f = fold_diacritics(term);
-            if match_case { f } else { f.to_lowercase() }
-        };
-        let needle: Vec<char> = norm_term.chars().collect();
-        if needle.is_empty() || needle.len() > folded_chars.len() {
-            continue;
-        }
-        let mut i = 0;
-        while i + needle.len() <= folded_chars.len() {
-            if folded_chars[i..i + needle.len()] == needle[..] {
-                raw.push((byte_spans[i].0, byte_spans[i + needle.len() - 1].1));
-                i += needle.len();
-            } else {
-                i += 1;
-            }
-        }
-    }
-    if raw.is_empty() {
-        return raw;
-    }
-    raw.sort_unstable_by_key(|&(s, e)| (s, e));
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
-    for (s, e) in raw {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 {
-                last.1 = last.1.max(e);
-                continue;
-            }
-        }
-        merged.push((s, e));
-    }
-    merged
-}
-
-fn index_cache_path() -> Option<PathBuf> {
-    let local = env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(local).join("RSearch").join("index.bin"))
-}
-
-fn register_app_hotkey(hwnd: HWND, mods: u32, vk: u32) -> bool {
-    const MOD_NOREPEAT: u32 = 0x4000;
-    // SAFETY: Re-registering our single global hotkey ID on valid `hwnd`.
-    unsafe {
-        UnregisterHotKey(hwnd, HOTKEY_ALT_SPACE_ID);
-        RegisterHotKey(hwnd, HOTKEY_ALT_SPACE_ID, mods | MOD_NOREPEAT, vk) != 0
-    }
-}
-
-fn format_folder_scope_query(folder: &str) -> String {
-    let trimmed = folder.trim().trim_matches('"');
-    if trimmed.ends_with('\\') {
-        format!("path:\"{trimmed}\" ")
-    } else {
-        format!("path:\"{trimmed}\\\" ")
-    }
-}
-
-fn extract_folder_arg() -> Option<String> {
-    let mut args = env::args().skip(1);
-    while let Some(a) = args.next() {
-        if a == "--folder" {
-            return args.next();
-        }
-    }
-    None
 }
 
 fn main() {
@@ -5077,6 +4407,7 @@ fn main() {
         Arc::clone(&search_gen),
         Arc::clone(&pending_search),
         hwnd_main as usize,
+        WM_APP_SEARCH_DONE,
     );
 
     let state = Box::new(AppState {
@@ -5172,13 +4503,15 @@ fn main() {
     }
     // SAFETY: Reading custom hotkey from valid `state_ptr` on UI thread.
     let (hk_mods, hk_vk) = unsafe { ((*state_ptr).settings.hotkey_mods, (*state_ptr).settings.hotkey_vk) };
-    register_app_hotkey(hwnd_main, hk_mods, hk_vk);
+    register_app_hotkey(hwnd_main, HOTKEY_ALT_SPACE_ID, hk_mods, hk_vk);
 
     // SAFETY: `state_ptr` is valid on the UI thread before message loop begins.
     unsafe {
         let st = &mut *state_ptr;
         st.engine
             .set_category_extensions(st.settings.to_category_extensions());
+        st.engine
+            .set_exclude_patterns(st.settings.exclude_patterns());
         if st.settings.start_with_windows {
             // Auto-upgrade existing HKCU\...\Run entry so Windows startup launches silently with `--background`.
             apply_start_with_windows(true);
