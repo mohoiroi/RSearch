@@ -871,7 +871,15 @@ impl FrecencyStore {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = fs::write(path, self.to_tsv());
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        if fs::write(&tmp_path, self.to_tsv()).is_ok() {
+            let _ = fs::remove_file(&path);
+            if fs::rename(&tmp_path, &path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -1166,6 +1174,16 @@ fn raw_frecency(e: &FrecencyEntry, now: u64) -> u64 {
 }
 
 fn frecency_file_path() -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if exe_dir.join("portable.txt").exists()
+                || exe_dir.join("settings.ini").exists()
+                || exe_dir.join("settings.ini.bak").exists()
+            {
+                return Some(exe_dir.join("frecency.tsv"));
+            }
+        }
+    }
     let local = env::var_os("LOCALAPPDATA")?;
     Some(PathBuf::from(local).join("RSearch").join("frecency.tsv"))
 }

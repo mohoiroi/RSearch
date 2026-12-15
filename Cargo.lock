@@ -25,7 +25,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "fastfind-core",
 ]
@@ -63,7 +63,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "fastfind-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "memchr",
  "parking_lot",
@@ -177,7 +177,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rsearch-native"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "fastfind-core",
  "parking_lot",

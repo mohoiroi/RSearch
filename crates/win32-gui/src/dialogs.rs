@@ -1362,7 +1362,7 @@ pub fn show_options_dialog(
         scale_px(712, dpi), // Tab 1: Giao diện
         scale_px(628, dpi), // Tab 2: Định dạng + Bookmarks
         scale_px(330, dpi), // Tab 3: Dịch vụ + Dữ liệu & Sao lưu
-        scale_px(596, dpi), // Tab 4: Thông tin + Cập nhật + Mẹo sử dụng
+        scale_px(638, dpi), // Tab 4: Thông tin + Cập nhật + Mẹo sử dụng
     ];
 
     let edit_cls = to_wide_null("EDIT");
@@ -2662,6 +2662,7 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
                     (tr("Tính nhanh", "Calculator"), tr("VD: (1250 + 350) * 1.1", "e.g. (1250 + 350) * 1.1")),
                     (tr("Gõ /", "Type /"), tr("Lệnh nhanh, lọc tệp & /cài đặt", "Quick commands, filters & /settings")),
                     (tr("Chuột phải", "Right-click"), tr("Ghim, xóa gần đây, mở thư mục...", "Pin, remove recent, open folder...")),
+                    ("Ctrl + Shift + I", tr("Chép ảnh xem trước · portable.txt cạnh .exe", "Copy preview image · portable.txt next to .exe")),
                     ("Ctrl + P  /  Ctrl + Q", tr("Mở Cài đặt  ·  Thoát hoàn toàn", "Open Settings  ·  Quit app")),
                 ];
                 let tr_h = scale_px(42, dpi);

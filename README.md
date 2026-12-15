@@ -3,12 +3,12 @@
 > **Trình tìm kiếm tệp NTFS siêu tốc & thanh lệnh tối giản cho Windows 11 — viết bằng Rust + Win32 API thuần.**  
 > **Ultra-fast Windows 11 NTFS file search & native command launcher — written in pure Rust + Win32 API.**
 
-[![Release v0.2.2](https://img.shields.io/badge/Release-v0.2.2-60CDFF?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/tag/v0.2.2)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/tag/v0.2.2)
-[![Size](https://img.shields.io/badge/Portable-0.79%20MB-22C55E?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/download/v0.2.2/RSearch-win64.zip)
+[![Release v0.2.3](https://img.shields.io/badge/Release-v0.2.3-60CDFF?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/tag/v0.2.3)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/tag/v0.2.3)
+[![Size](https://img.shields.io/badge/Portable-0.79%20MB-22C55E?style=flat-square)](https://github.com/mohoiroi/RSearch/releases/download/v0.2.3/RSearch-win64.zip)
 
 [Tiếng Việt](#tiếng-việt) · [English](#english)  
-[Tải về / Download](https://github.com/mohoiroi/RSearch/releases/tag/v0.2.2)
+[Tải về / Download](https://github.com/mohoiroi/RSearch/releases/tag/v0.2.3)
 
 ---
 
@@ -52,14 +52,14 @@ Thay vì quét từng thư mục trên ổ cứng hay chạy dịch vụ đánh 
   - **Máy tính nhanh** `(1250 + 350) * 1.1`, **đổi đơn vị** (`150mb to gb`, `30 c sang f`), **xem trước màu** `#60CDFF`.
   - **Ghim mục yêu thích** (đổi thứ tự bằng `Alt+↑/↓`), mục **truy cập gần đây** (bật/tắt tùy ý) và **Bookmarks** lưu bộ lọc hay dùng.
 - **Khung Xem trước (`Alt+P`) & Chọn nhiều tệp**
-  - Xem trước trực tiếp ảnh (PNG/JPG/BMP/GIF/ICO/WebP/HEIC/PDF/Video thumbnail), văn bản/code (tự nhảy tới & tô sáng dòng khớp `content:`) và danh sách mục con của thư mục.
-  - Kéo thả vạch ngăn cách để thay đổi độ rộng khung Xem trước; nhấp đúp để đặt lại tỷ lệ tự động.
+  - Xem trước trực tiếp ảnh (PNG/JPG/BMP/GIF/ICO/WebP/HEIC/PDF/Video thumbnail), văn bản/code (tô màu cú pháp cơ bản, tự nhảy tới & tô sáng dòng khớp `content:`), mục lục kho nén `.zip`/`.jar` và danh sách mục con của thư mục.
+  - Sao chép ảnh đang xem trước thẳng vào Clipboard bằng `Ctrl+Shift+I`; kéo thả vạch ngăn cách để đổi độ rộng khung Xem trước.
   - **Chọn nhiều tệp** (`Ctrl+Click`, `Shift+Click`, `Ctrl+Shift+A`) để Copy, Cut, Xóa, Sao chép đường dẫn hoặc **Kéo thả hàng loạt** sang Explorer, Zalo, Discord...
 - **Giao diện Windows 11 gốc & Animation mượt VSync**
   - Chế độ **Tối / Sáng / Tự động đồng bộ Windows** (`WM_SETTINGCHANGE`), kính mờ Acrylic, 5 màu chủ đề + chọn màu tùy chỉnh.
-  - Bảng Cài đặt áp dụng ngay lập tức (không cần bấm Lưu), cuộn mượt và animation khóa trực tiếp vào VSync phần cứng (`DwmFlush`).
-- **Tự động cập nhật gọn nhẹ (WinHTTP)**
-  - Tự kiểm tra phiên bản mới từ GitHub Releases (có thể bật/tắt trong **Cài đặt → Thông tin**), tải và tự thay thế tệp `.exe` an toàn chỉ với 1 lần nhấn.
+  - Bảng Cài đặt áp dụng ngay lập tức (ghi nguyên tử kèm tự khôi phục `.bak`, hỗ trợ **Chế độ Portable** khi đặt `portable.txt` cạnh `RSearch.exe`), cuộn mượt và animation khóa VSync (`DwmFlush`).
+- **Tự động cập nhật gọn nhẹ (WinHTTP + SHA-256)**
+  - Tự kiểm tra phiên bản mới từ GitHub Releases (có thể bật/tắt trong **Cài đặt → Thông tin**), xác thực toàn vẹn SHA-256, thay thế tệp `.exe` an toàn và tự khởi chạy lại bản mới chỉ với 1 lần nhấn.
 
 ---
 
