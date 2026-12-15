@@ -2751,7 +2751,7 @@ fn paint_options_dialog(hwnd: HWND, state: &mut OptionsDialogState<'_>) {
         SelectObject(hdc, theme.font_small);
         SetTextColor(hdc, c.text_muted);
         let mut v_rc = RECT { left: scale_px(16, dpi), top: ch - state.footer_h - scale_px(28, dpi), right: state.sidebar_w - scale_px(10, dpi), bottom: ch - state.footer_h - scale_px(10, dpi) };
-        with_wide_stack("v0.1 · Mohoiroi", |p, len| {
+        with_wide_stack(concat!("v", env!("CARGO_PKG_VERSION"), " · Mohoiroi"), |p, len| {
             DrawTextW(hdc, p, len, &mut v_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         });
 
