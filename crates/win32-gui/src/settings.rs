@@ -193,20 +193,56 @@ impl AppSettings {
         let Some(path) = settings_file_path() else {
             return Self::default();
         };
-        match fs::read_to_string(path) {
-            Ok(content) => Self::from_ini(&content),
-            Err(_) => Self::default(),
-        }
+        Self::load_from_path(&path)
     }
 
     pub fn save(&self) {
         let Some(path) = settings_file_path() else {
             return;
         };
+        self.save_to_path(&path);
+    }
+
+    /// Loads settings from `path`, automatically recovering from `settings.ini.bak` if `path` is missing or corrupted.
+    fn load_from_path(path: &std::path::Path) -> Self {
+        if let Ok(content) = fs::read_to_string(path) {
+            if content.contains('=') {
+                return Self::from_ini(&content);
+            }
+        }
+        let bak_path = with_appended_suffix(path, ".bak");
+        if let Ok(bak_content) = fs::read_to_string(&bak_path) {
+            if bak_content.contains('=') {
+                let _ = fs::copy(&bak_path, path);
+                return Self::from_ini(&bak_content);
+            }
+        }
+        Self::default()
+    }
+
+    /// Atomically saves settings via `.tmp` rename while maintaining a `.bak` recovery copy.
+    fn save_to_path(&self, path: &std::path::Path) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = fs::write(path, self.to_ini());
+        let content = self.to_ini();
+        let tmp_path = with_appended_suffix(path, ".tmp");
+        let bak_path = with_appended_suffix(path, ".bak");
+
+        if fs::write(&tmp_path, &content).is_err() {
+            return;
+        }
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.len() > 0 {
+                let _ = fs::copy(path, &bak_path);
+            }
+        }
+        let _ = fs::remove_file(path);
+        if fs::rename(&tmp_path, path).is_err() {
+            // Fallback restore from backup if atomic swap fails.
+            let _ = fs::copy(&bak_path, path);
+            let _ = fs::remove_file(&tmp_path);
+        }
     }
 
     pub fn to_ini(&self) -> String {
@@ -606,7 +642,27 @@ impl AppSettings {
     }
 }
 
+fn with_appended_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Resolves `settings.ini` path:
+/// - **Portable mode**: if `portable.txt`, `settings.ini`, or `settings.ini.bak` exists next to
+///   `RSearch.exe`, stores settings right alongside the executable (safe across OS reinstalls / cloud sync).
+/// - **Standard mode**: `%APPDATA%\RSearch\settings.ini`.
 fn settings_file_path() -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let portable_ini = exe_dir.join("settings.ini");
+            let portable_bak = exe_dir.join("settings.ini.bak");
+            let portable_flag = exe_dir.join("portable.txt");
+            if portable_flag.exists() || portable_ini.exists() || portable_bak.exists() {
+                return Some(portable_ini);
+            }
+        }
+    }
     let appdata = env::var_os("APPDATA")?;
     Some(PathBuf::from(appdata).join("RSearch").join("settings.ini"))
 }
@@ -858,5 +914,33 @@ mod tests {
             decoded.exclude_patterns(),
             vec!["$recycle.bin", "node_modules"]
         );
+    }
+
+    #[test]
+    fn test_atomic_save_backup_and_recovery() {
+        let dir = env::temp_dir().join(format!("rsearch_settings_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ini = dir.join("settings.ini");
+        let bak = dir.join("settings.ini.bak");
+
+        let mut s1 = AppSettings::default();
+        s1.theme_mode = 1;
+        s1.excludes = "node_modules".to_owned();
+        s1.save_to_path(&ini);
+        assert!(ini.exists());
+
+        let mut s2 = s1.clone();
+        s2.font_delta = 2;
+        s2.save_to_path(&ini);
+        assert!(bak.exists(), "second save should create .bak backup");
+
+        // Simulate accidental deletion of settings.ini -> recovers automatically from .bak!
+        let _ = fs::remove_file(&ini);
+        let recovered = AppSettings::load_from_path(&ini);
+        assert_eq!(recovered.theme_mode, 1);
+        assert_eq!(recovered.excludes, "node_modules");
+        assert!(ini.exists(), "recovery should restore settings.ini from .bak");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
