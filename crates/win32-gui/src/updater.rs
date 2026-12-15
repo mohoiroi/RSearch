@@ -121,7 +121,7 @@ fn https_get(host: &str, path: &str, extra_headers: Option<&str>, max_bytes: usi
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
     let api = winhttp().ok_or_else(|| "Không thể nạp WinHTTP".to_owned())?;
-    let ua = to_wide_null("RSearch-Updater/0.1");
+    let ua = to_wide_null(concat!("RSearch-Updater/", env!("CARGO_PKG_VERSION")));
     let host_w = to_wide_null(host);
     let path_w = to_wide_null(path);
     let verb_w = to_wide_null("GET");
