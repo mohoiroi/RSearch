@@ -4250,32 +4250,56 @@ fn main() {
             .skip(1)
             .any(|a| a == "--background" || a == "--minimized");
 
+    let post_update = env::args().any(|a| a == "--post-update") || updater::has_old_binary();
     // Single-instance guard: if RSearch GUI is already running, summon it (and pass `--folder` if set).
+    // When launched with `--post-update`, wait up to 5 s for the previous version to exit and release the mutex.
     let mutex_name = shell::to_wide_null("Local\\RSearchSingleInstanceV1");
-    // SAFETY: Creating a named mutex owned by this process; closed automatically at exit.
-    let single_mutex = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
-    // SAFETY: Checking `ERROR_ALREADY_EXISTS` immediately after `CreateMutexW`.
-    if !single_mutex.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let cls = shell::to_wide_null("RSearchFlowPaletteWindow");
-        // SAFETY: Finding existing RSearch palette window and forwarding activation / folder scope.
-        unsafe {
-            let existing = FindWindowW(cls.as_ptr(), ptr::null());
-            if !existing.is_null() {
-                if let Some(ref folder) = initial_folder {
-                    let bytes = folder.as_bytes();
-                    let cds = COPYDATASTRUCT {
-                        dwData: COPYDATA_FOLDER_SCOPE,
-                        cbData: bytes.len() as u32,
-                        lpData: bytes.as_ptr() as *mut c_void,
-                    };
-                    SendMessageW(existing, WM_COPYDATA, 0, ptr::addr_of!(cds) as LPARAM);
-                } else if !start_hidden {
-                    PostMessageW(existing, WM_APP_SHOW_SELF, 0, 0);
-                }
+    let single_mutex = {
+        let mut acquired = ptr::null_mut();
+        let max_attempts = if post_update { 50 } else { 1 };
+        for attempt in 0..max_attempts {
+            // SAFETY: Creating a named mutex owned by this process; closed automatically at exit.
+            let h = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
+            // SAFETY: Checking `ERROR_ALREADY_EXISTS` immediately after `CreateMutexW`.
+            let already = !h.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            if !already {
+                acquired = h;
+                break;
             }
-            CloseHandle(single_mutex);
+            if post_update && attempt + 1 < max_attempts {
+                // SAFETY: Closing duplicate handle before waiting for old instance to exit.
+                unsafe {
+                    CloseHandle(h);
+                }
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            let cls = shell::to_wide_null("RSearchFlowPaletteWindow");
+            // SAFETY: Finding existing RSearch palette window and forwarding activation / folder scope.
+            unsafe {
+                let existing = FindWindowW(cls.as_ptr(), ptr::null());
+                if !existing.is_null() {
+                    if let Some(ref folder) = initial_folder {
+                        let bytes = folder.as_bytes();
+                        let cds = COPYDATASTRUCT {
+                            dwData: COPYDATA_FOLDER_SCOPE,
+                            cbData: bytes.len() as u32,
+                            lpData: bytes.as_ptr() as *mut c_void,
+                        };
+                        SendMessageW(existing, WM_COPYDATA, 0, ptr::addr_of!(cds) as LPARAM);
+                    } else if !start_hidden {
+                        PostMessageW(existing, WM_APP_SHOW_SELF, 0, 0);
+                    }
+                }
+                CloseHandle(h);
+            }
+            return;
         }
-        return;
+        acquired
+    };
+    if post_update {
+        // Old instance has now exited; clean up `RSearch.exe.old` cleanly.
+        updater::cleanup_old_binary();
     }
 
     enable_per_monitor_dpi();

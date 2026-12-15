@@ -528,8 +528,16 @@ pub fn download_and_install_update(exe_url: &str, sha256_url: Option<&str>) -> R
         let _ = crate::service::launch_elevated_service_action("--restart-service");
     }
 
-    let _ = Command::new(&cur_exe).spawn();
+    // Pass `--post-update` so the new instance waits for this process to release the single-instance mutex.
+    let _ = Command::new(&cur_exe).arg("--post-update").spawn();
     Ok(())
+}
+
+/// Returns `true` if a leftover `RSearch.exe.old` exists next to the running binary (indicating a fresh self-update).
+pub fn has_old_binary() -> bool {
+    std::env::current_exe()
+        .map(|cur| with_appended_ext(&cur, "old").exists())
+        .unwrap_or(false)
 }
 
 /// Removes leftover `RSearch.exe.old` after a previous in-place self-update.
